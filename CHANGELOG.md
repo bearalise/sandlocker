@@ -27,6 +27,12 @@ review: `docs/design/M2出口评审.md`.
 ### Added
 
 #### M3 Beta (clustering + multi-tenancy)
+- **Density benchmark memory pressure (M3-Q9 follow-up)** — `sl-node run --hold-secs` gains
+  `--pressure-pct N` (default 0): before marking HELD, it writes ~N% of the configured guest memory
+  into guest `/tmp` (tmpfs), so density measurements can exercise real dirty pages instead of only
+  idle instances (tolerates tmpfs ENOSPC and reports actual MiB). `bench-density.sh` exposes
+  `DENSITY_PRESSURE_PCT` and records `pressure_pct` in its JSON. Existing evidence remains
+  idle-instance; a bare-metal re-run with pressure is still required for capacity planning.
 - **CLI pause / resume / fork** — `sandlocker pause <id>`, `sandlocker resume <id>`, and
   `sandlocker fork <id> [--ttl N] [--idle N]` now expose the M2 snapshot lifecycle from the CLI
   (matching REST/SDK), forwarding the global `--api-key` when set. Verified against a live daemon

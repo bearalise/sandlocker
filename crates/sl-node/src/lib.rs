@@ -290,6 +290,9 @@ struct Config {
     /// --exec-bench <模板目录>：§8.1「exec 启动开销 ≤20ms」实测——单实例上串行跑 N 次
     /// `exec("true")` 端到端往返，出 `{"metric":"exec_overhead",...}`。随后退出。免 root。
     exec_bench: Option<PathBuf>,
+    /// --pressure-pct N：`run --hold-secs` 保活前在 guest `/tmp`（tmpfs）写入约 N% 配置内存的
+    /// 脏页，使密度基准测的是**带内存压力**的实例而非空闲实例（M3-Q9 待办；0=关，默认 0）。
+    pressure_pct: u32,
     /// --vcpus N / --mem-mib N：`run` 路径 microVM 规格（默认 1 vCPU / 128MiB，即历史写死值，零回归）。
     ///
     /// 加这两个旋钮是为了 **M3-Q9 的口径正确性**：密度 SLO（PRD §8.1）分两档——「≥200 @ 默认规格
@@ -2202,6 +2205,14 @@ fn boot_args() -> &'static str {
 }
 
 /// 重试握手直到 guest 内 sl-envd 就绪，然后执行命令（--cmd 单条 / 缺省 demo 序列）。
+/// 内存压力大小（MiB）：按配置内存百分比计算，封顶 95%，非零至少 1MiB。
+fn pressure_mib(mem_mib: u32, pct: u32) -> u64 {
+    if mem_mib == 0 || pct == 0 {
+        return 0;
+    }
+    (mem_mib as u64 * pct.min(95) as u64 / 100).max(1)
+}
+
 fn drive_exec(cfg: &Config, uds_path: &Path, child: &mut Child, spawn_at: Instant) -> Result<(), String> {
     let mut stream = loop {
         // FC 若已退出则提前失败，别空等到超时
@@ -2245,6 +2256,26 @@ fn drive_exec(cfg: &Config, uds_path: &Path, child: &mut Child, spawn_at: Instan
 
     // 保活模式（密度 bench）：打 HELD 标记后保活 N 秒，再走既有 kill_group 干净销毁
     if cfg.hold_secs > 0 {
+        // M3-Q9 待办：按配置比例在 guest tmpfs 写入脏页，使密度基准施加真实内存压力。
+        if cfg.pressure_pct > 0 {
+            let mib = pressure_mib(cfg.mem_mib, cfg.pressure_pct);
+            // tmpfs 容量可能小于目标比例：dd 到 ENOSPC 也保留已写页面（`|| true`），再按实际文件大小报告。
+            let cmd = format!(
+                "dd if=/dev/zero of=/tmp/sl-pressure bs=1M count={mib} 2>/dev/null || true; wc -c < /tmp/sl-pressure 2>/dev/null || echo 0"
+            );
+            let (_code, out, err) = exec(&mut stream, &cmd)?;
+            let bytes = out.lines().last().unwrap_or("").trim().parse::<u64>().unwrap_or(0);
+            if bytes == 0 {
+                return Err(format!("内存压力填充失败: {}", err.trim()));
+            }
+            println!(
+                "[sl-node] pressure={}MiB（目标 {}% of {}MiB，实际 {}MiB，guest tmpfs）",
+                mib,
+                cfg.pressure_pct.min(95),
+                cfg.mem_mib,
+                bytes / (1024 * 1024)
+            );
+        }
         println!("[sl-node] HELD ready={ready_ms}ms hold={}s", cfg.hold_secs);
         thread::sleep(Duration::from_secs(cfg.hold_secs));
         return Ok(());
@@ -2547,6 +2578,7 @@ fn clone_paths(cfg: &Config) -> Config {
         q5_reconcile: None,
         gw_addr: None,
         exec_bench: None,
+        pressure_pct: 0,
         vcpus: 1,
         mem_mib: 128,
         snap_kms_key: None,
@@ -4241,6 +4273,7 @@ fn parse_args() -> Config {
         q5_reconcile: None,
         gw_addr: None,
         exec_bench: None,
+        pressure_pct: 0,
         vcpus: 1,
         mem_mib: 128,
         snap_kms_key: None,
@@ -4345,6 +4378,7 @@ fn parse_args() -> Config {
             "--exec-bench" => cfg.exec_bench = Some(PathBuf::from(take())),
             "--vcpus" => cfg.vcpus = take().parse().unwrap_or(1),
             "--mem-mib" => cfg.mem_mib = take().parse().unwrap_or(128),
+            "--pressure-pct" => cfg.pressure_pct = take().parse().unwrap_or(0),
             "--snap-kms-key" => cfg.snap_kms_key = Some(PathBuf::from(take())),
             "--snap-kms-init" => cfg.snap_kms_init = Some(PathBuf::from(take())),
             "--snapcrypt-reconcile" => cfg.snapcrypt_reconcile = true,
@@ -4412,7 +4446,7 @@ fn parse_args() -> Config {
             "run" => {}
             other => {
                 eprintln!("未知参数: {other}");
-                eprintln!("用法: sl-node [run] [--boot api|config-file|jailer] [--kernel P] [--prev-kernel PATH] [--rootfs P] [--fc P] [--jailer P] [--workdir P] [--cmd \"命令\"] [--snap-create DIR] [--snap-load DIR] [--clone-entropy-check DIR] [--dmthin-reconcile] [--nftfw-reconcile] [--net-gate-reconcile] [--net-live-reconcile 模板DIR] [--net-live] [--uplink IFACE] [--dns-reconcile] [--thin] [--oci-pull ref|archive] [--oci-out PATH] [--build sandlocker.toml] [--rebuild-all] [--store DIR] [--orch-reconcile 模板DIR] [--orch-bench 模板DIR] [--pool-bench 模板DIR] [--gvisor-reconcile 模板DIR] [--abi-contract 模板DIR] [--q5-reconcile 模板DIR] [--gw-reconcile 模板DIR] [--pty-reconcile 模板DIR] [--exec-stream-reconcile 模板DIR] [--net-egress-reconcile 模板DIR] [--serve] [--gw-addr host:port] [--addr host:port] [--tick-secs N] [--template-root DIR] [--run-root DIR] [--pool-size N] [--pool-template NAME] [--hot-size N] [--gvisor] [--gvisor-bin PATH] [--gvisor-rootful] [--no-netns] [--uid N] [--gid N] [--cycles N] [--json] [--hold-secs N]");
+                eprintln!("用法: sl-node [run] [--boot api|config-file|jailer] [--kernel P] [--prev-kernel PATH] [--rootfs P] [--fc P] [--jailer P] [--workdir P] [--cmd \"命令\"] [--snap-create DIR] [--snap-load DIR] [--clone-entropy-check DIR] [--dmthin-reconcile] [--nftfw-reconcile] [--net-gate-reconcile] [--net-live-reconcile 模板DIR] [--net-live] [--uplink IFACE] [--dns-reconcile] [--thin] [--oci-pull ref|archive] [--oci-out PATH] [--build sandlocker.toml] [--rebuild-all] [--store DIR] [--orch-reconcile 模板DIR] [--orch-bench 模板DIR] [--pool-bench 模板DIR] [--gvisor-reconcile 模板DIR] [--abi-contract 模板DIR] [--q5-reconcile 模板DIR] [--gw-reconcile 模板DIR] [--pty-reconcile 模板DIR] [--exec-stream-reconcile 模板DIR] [--net-egress-reconcile 模板DIR] [--serve] [--gw-addr host:port] [--addr host:port] [--tick-secs N] [--template-root DIR] [--run-root DIR] [--pool-size N] [--pool-template NAME] [--hot-size N] [--gvisor] [--gvisor-bin PATH] [--gvisor-rootful] [--no-netns] [--uid N] [--gid N] [--cycles N] [--json] [--hold-secs N] [--pressure-pct N]");
                 std::process::exit(2);
             }
         }

@@ -30,6 +30,7 @@ HOLD="${DENSITY_HOLD:-120}"          # 每实例保活秒数（须覆盖整个�
 MAX="${DENSITY_MAX:-256}"            # 硬上限（裸金属调高；小机由内存地板先触发）
 MEM_FLOOR_MB="${DENSITY_MEM_FLOOR_MB:-512}"  # 可用内存低于此值即停，避免打爆宿主
 READY_TIMEOUT="${DENSITY_READY_TIMEOUT:-30}"
+PRESSURE_PCT="${DENSITY_PRESSURE_PCT:-0}"   # 每实例在 guest tmpfs 写入配置内存的 N%（0=空闲实例）
 DDIR="$REPO_ROOT/build/run/density"
 rm -rf "$DDIR"; mkdir -p "$DDIR"
 
@@ -46,7 +47,7 @@ for i in $(seq 1 "$MAX"); do
   fi
 
   wd="$DDIR/i$i"; mkdir -p "$wd"
-  ( "$SL_NODE" run --workdir "$wd" --hold-secs "$HOLD" --vcpus "$VCPUS" --mem-mib "$MEM_MIB" > "$wd/log" 2>&1 ) &
+  ( "$SL_NODE" run --workdir "$wd" --hold-secs "$HOLD" --vcpus "$VCPUS" --mem-mib "$MEM_MIB" --pressure-pct "$PRESSURE_PCT" > "$wd/log" 2>&1 ) &
   pids+=("$!")
 
   # 等该实例 HELD（就绪）或失败
@@ -87,8 +88,8 @@ echo "[density] 自清理后 firecracker 残留=$resid" >&2
 DENSITY_MIN="${DENSITY_MIN:-0}"
 
 # spec/vcpus/mem_mib 一并入 JSON：密度数字**必须**带着它是哪一档才有意义（见文件头说明）。
-printf '{"metric":"density","spec":"%s","vcpus":%d,"mem_mib":%d,"max_instances":%d,"stop_reason":"%s","mem_start_mb":%d,"used_total_mb":%d,"per_vm_mb_est":%d,"residue":%d,"density_min":%d,"curve":[%s]}\n' \
-  "$SPEC_LABEL" "$VCPUS" "$MEM_MIB" "$max_ok" "$stop_reason" "$mem0" "$used_total" "$per_vm" "$resid" "$DENSITY_MIN" "$points"
+printf '{"metric":"density","spec":"%s","vcpus":%d,"mem_mib":%d,"pressure_pct":%d,"max_instances":%d,"stop_reason":"%s","mem_start_mb":%d,"used_total_mb":%d,"per_vm_mb_est":%d,"residue":%d,"density_min":%d,"curve":[%s]}\n' \
+  "$SPEC_LABEL" "$VCPUS" "$MEM_MIB" "$PRESSURE_PCT" "$max_ok" "$stop_reason" "$mem0" "$used_total" "$per_vm" "$resid" "$DENSITY_MIN" "$points"
 
 if [ "$DENSITY_MIN" -gt 0 ] && [ "$max_ok" -lt "$DENSITY_MIN" ]; then
   echo "[density] M3-Q9 未达标（$SPEC_LABEL 档）：峰值 $max_ok < DENSITY_MIN=${DENSITY_MIN}（停因=${stop_reason}）" >&2
