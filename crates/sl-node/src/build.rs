@@ -936,7 +936,7 @@ fn parent_dir(path: &str) -> String {
     }
 }
 
-fn firecracker_version(fc_bin: &Path) -> String {
+pub(crate) fn firecracker_version(fc_bin: &Path) -> String {
     Command::new(fc_bin)
         .arg("--version")
         .output()
@@ -945,6 +945,13 @@ fn firecracker_version(fc_bin: &Path) -> String {
         .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// 内核指纹（ADR-16 快照键的 `kernel_version`）：sha256 文件前 12 hex。
+/// 与构建时写入 `manifest.json` 的 `adr16_key.kernel_version` 同口径，供节点心跳/调度兼容判定使用。
+pub(crate) fn kernel_fingerprint(path: &Path) -> Result<String, String> {
+    let d = sha256_file(path)?;
+    Ok(hex(&d)[..12].to_string())
 }
 
 fn now_unix() -> u64 {

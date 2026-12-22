@@ -236,7 +236,28 @@ pub fn serve(cfg: &Config) -> Result<(), String> {
         let node_id_hb = node_id.clone();
         // 心跳键的值现在带**容量**（cpus/mem_mib）——调度器据此决定往哪台放（sched.rs）。
         // 随心跳刷新而非只写一次：机器规格可能因重启/内核参数（如 `mem=128G maxcpus=64`）变化。
-        let meta = crate::sched::local_capacity(&addr).to_json();
+        // M3 W10 余项：同时上报内核指纹 / Firecracker 版本 / N-1 旧内核，供 ADR-16 兼容矩阵过滤。
+        let kernel_ver = crate::build::kernel_fingerprint(&cfg.kernel).unwrap_or_default();
+        let vmm_ver = crate::build::firecracker_version(&cfg.fc_bin);
+        let mut n1_paths = cfg.prev_kernels.clone();
+        if n1_paths.is_empty() {
+            if let Some(parent) = cfg.kernel.parent() {
+                let p = parent.join("vmlinux.prev");
+                if p.exists() {
+                    n1_paths.push(p);
+                }
+            }
+        }
+        let n1_kernels: Vec<String> = n1_paths
+            .iter()
+            .filter_map(|p| crate::build::kernel_fingerprint(p).ok())
+            .collect();
+        crate::sched::set_local_versions(kernel_ver.clone(), vmm_ver.clone(), n1_kernels.clone());
+        let mut cap = crate::sched::local_capacity(&addr);
+        cap.kernel_version = kernel_ver;
+        cap.vmm_version = vmm_ver;
+        cap.n1_kernels = n1_kernels;
+        let meta = cap.to_json();
         // 心跳租约窗 max(tick*3, 15s)；续租周期 ~ttl/3。
         let ttl = std::cmp::max(cfg.tick_secs as i64 * 3, 15);
         let period = std::cmp::max((ttl / 3) as u64, 1);
@@ -850,6 +871,7 @@ fn schedule_create<S: Read + Write>(
     rt: &Remote,
     gw: &Gateway,
     auth: &SharedAuth,
+    template_root: &Path,
     body: &[u8],
     project: Option<&str>,
     parent: &crate::trace::SpanCtx,
@@ -875,16 +897,47 @@ fn schedule_create<S: Read + Write>(
             }
         }
     };
+    // M3 W10 余项：ADR-16 快照版本钉 → 调度器只把恢复放到兼容节点（内核/VMM）。
+    // 非预烘焙模板无 manifest/pin → None，保持原调度口径。
+    let pin = v.get("template").and_then(|x| x.as_str()).and_then(|name| {
+        let o = shared.lock().unwrap();
+        resolve_template(&o, template_root, name).ok().and_then(|d| crate::retention::pin_from_template(&d))
+    });
     sp.attr("sandlocker.candidates", nodes.len());
-    let target = match crate::sched::place(&nodes, vcpus, mem, &self_id, rt.sched) {
+    let target = match crate::sched::place_with_pin(&nodes, vcpus, mem, &self_id, rt.sched, pin.as_ref()) {
         Some(t) => t,
         None => {
+            if let Some(p) = pin.as_ref() {
+                if !nodes.is_empty() && !crate::sched::any_compatible(&nodes, p) {
+                    sp.attr("sandlocker.placement", "no-compatible-node");
+                    sp.end(Some("无兼容版本节点"));
+                    let code = 409u16;
+                    crate::metrics::metrics().record_api(code);
+                    return Some((
+                        code,
+                        write_response(
+                            stream,
+                            code,
+                            json,
+                            &err_json("无兼容版本节点（ADR-16：快照版本钉与节点内核/VMM 不匹配）"),
+                        ),
+                    ));
+                }
+            }
             sp.attr("sandlocker.placement", "none-fit");
             sp.end(None);
             return None;
         }
     };
     sp.attr("sandlocker.target", &target);
+    if let Some(p) = pin.as_ref() {
+        if let Some(n) = nodes.iter().find(|n| n.id == target) {
+            if let Some(w) = crate::sched::old_kernel_warning(n, p) {
+                sp.attr("sandlocker.kernel_warning", &w);
+                eprintln!("[sandlocker][WARN] {w}");
+            }
+        }
+    }
     if target == self_id {
         sp.attr("sandlocker.placement", "local");
         sp.end(None);
@@ -1016,7 +1069,7 @@ fn handle_conn(
     // 这一步之前，沙箱恒落在收到请求的副本上——三副本前挂个轮询 LB 看着像均衡，
     // 直接打某一台就全堆在那一台。见 sched.rs 模块头。
     if matches!(route, Route::CreateSandbox) {
-        match schedule_create(&mut stream, shared, rt, gw, auth, &body, project.as_deref(), root.ctx()) {
+        match schedule_create(&mut stream, shared, rt, gw, auth, template_root, &body, project.as_deref(), root.ctx()) {
             Some((code, r)) => {
                 record_audit(auth, &route, project.as_deref(), code);
                 end_root(root, code);
@@ -1350,6 +1403,12 @@ fn create_sandbox(
             return Err(e);
         }
     };
+    // M3 W10 余项：本地恢复落在 N-1 旧内核上 → 返回「未打补丁 guest 内核」警告（ADR-16）。
+    let kernel_warning = crate::retention::pin_from_template(&dir).and_then(|p| crate::sched::local_kernel_warning(&p));
+    if let Some(w) = &kernel_warning {
+        node_span.attr("sandlocker.kernel_warning", w);
+        eprintln!("[sandlocker][WARN] {w}");
+    }
     let out = match o.create_in(&dir, &spec) {
         Ok(v) => v,
         Err(e) => {
@@ -1381,8 +1440,12 @@ fn create_sandbox(
     if let Some(p) = project {
         o.tag_project(&out.id, p)?;
     }
+    let warn_field = match &kernel_warning {
+        Some(w) => format!(r#","kernel_warning":"{}""#, w.replace('\\', "\\\\").replace('"', "\\\"")),
+        None => String::new(),
+    };
     Ok(format!(
-        r#"{{"id":"{}","state":"running","machine_id":"{}","template":"{}","total_ms":{},"copy_ms":{},"api_ready_ms":{},"load_ms":{},"resume_ms":{},"pool_hit":{},"hot_hit":{}}}"#,
+        r#"{{"id":"{}","state":"running","machine_id":"{}","template":"{}","total_ms":{},"copy_ms":{},"api_ready_ms":{},"load_ms":{},"resume_ms":{},"pool_hit":{},"hot_hit":{}{warn_field}}}"#,
         out.id, out.machine_id, name, out.total_ms, out.copy_ms, out.api_ready_ms, out.load_ms, out.resume_ms, out.pool_hit, out.hot_hit
     )
     .into_bytes())

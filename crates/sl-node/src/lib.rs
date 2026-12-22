@@ -111,6 +111,9 @@ enum Boot {
 #[derive(Clone)]
 struct Config {
     kernel: PathBuf,
+    /// --prev-kernel <path>（可重复）：节点保留的 N-1 旧内核（ADR-16 兼容矩阵用；仍可恢复旧快照并告警）。
+    /// 缺省自动探测 `<kernel 同目录>/vmlinux.prev`（build-kernel.sh 会保留）。
+    prev_kernels: Vec<PathBuf>,
     rootfs: PathBuf,
     fc_bin: PathBuf,
     jailer_bin: PathBuf,
@@ -2479,6 +2482,7 @@ fn reconcile_cycles(cfg: &Config) -> Result<(), String> {
 fn clone_paths(cfg: &Config) -> Config {
     Config {
         kernel: cfg.kernel.clone(),
+        prev_kernels: cfg.prev_kernels.clone(),
         rootfs: cfg.rootfs.clone(),
         fc_bin: cfg.fc_bin.clone(),
         jailer_bin: cfg.jailer_bin.clone(),
@@ -3058,7 +3062,14 @@ fn run_sched_reconcile(cfg: &Config) -> Result<(), String> {
 
         // 三个等大的节点（8 vCPU / 8 GiB），外加一个**不自报容量**的老节点。
         for id in ["sc-a", "sc-b", "sc-c"] {
-            let cap = Capacity { addr: id.into(), cpus: 8, mem_mib: 8192 };
+            let cap = Capacity {
+                addr: id.into(),
+                cpus: 8,
+                mem_mib: 8192,
+                kernel_version: String::new(),
+                vmm_version: String::new(),
+                n1_kernels: Vec::new(),
+            };
             sl_store::cluster::register_node(store, id, cap.to_json().as_bytes(), 3600)
                 .map_err(|e| e.to_string())?;
         }
@@ -4162,6 +4173,7 @@ fn run_cluster_init(_cfg: &Config) -> Result<(), String> {
 fn parse_args() -> Config {
     let mut cfg = Config {
         kernel: PathBuf::from("build/kernel/vmlinux"),
+        prev_kernels: Vec::new(),
         rootfs: PathBuf::from("build/rootfs/rootfs.ext4"),
         fc_bin: PathBuf::from("build/firecracker/firecracker"),
         jailer_bin: PathBuf::from("build/firecracker/jailer"),
@@ -4260,6 +4272,7 @@ fn parse_args() -> Config {
         let mut take = || args.next().unwrap_or_else(|| { eprintln!("缺少 {a} 的参数值"); std::process::exit(2); });
         match a.as_str() {
             "--kernel" => cfg.kernel = PathBuf::from(take()),
+            "--prev-kernel" => cfg.prev_kernels.push(PathBuf::from(take())),
             "--rootfs" => cfg.rootfs = PathBuf::from(take()),
             "--fc" => cfg.fc_bin = PathBuf::from(take()),
             "--jailer" => cfg.jailer_bin = PathBuf::from(take()),
@@ -4376,7 +4389,7 @@ fn parse_args() -> Config {
             "run" => {}
             other => {
                 eprintln!("未知参数: {other}");
-                eprintln!("用法: sl-node [run] [--boot api|config-file|jailer] [--kernel P] [--rootfs P] [--fc P] [--jailer P] [--workdir P] [--cmd \"命令\"] [--snap-create DIR] [--snap-load DIR] [--clone-entropy-check DIR] [--dmthin-reconcile] [--nftfw-reconcile] [--net-gate-reconcile] [--net-live-reconcile 模板DIR] [--net-live] [--uplink IFACE] [--dns-reconcile] [--thin] [--oci-pull ref|archive] [--oci-out PATH] [--build sandlocker.toml] [--store DIR] [--orch-reconcile 模板DIR] [--orch-bench 模板DIR] [--pool-bench 模板DIR] [--gvisor-reconcile 模板DIR] [--abi-contract 模板DIR] [--q5-reconcile 模板DIR] [--gw-reconcile 模板DIR] [--pty-reconcile 模板DIR] [--exec-stream-reconcile 模板DIR] [--net-egress-reconcile 模板DIR] [--serve] [--gw-addr host:port] [--addr host:port] [--tick-secs N] [--template-root DIR] [--run-root DIR] [--pool-size N] [--pool-template NAME] [--hot-size N] [--gvisor] [--gvisor-bin PATH] [--no-netns] [--uid N] [--gid N] [--cycles N] [--json] [--hold-secs N]");
+                eprintln!("用法: sl-node [run] [--boot api|config-file|jailer] [--kernel P] [--prev-kernel PATH] [--rootfs P] [--fc P] [--jailer P] [--workdir P] [--cmd \"命令\"] [--snap-create DIR] [--snap-load DIR] [--clone-entropy-check DIR] [--dmthin-reconcile] [--nftfw-reconcile] [--net-gate-reconcile] [--net-live-reconcile 模板DIR] [--net-live] [--uplink IFACE] [--dns-reconcile] [--thin] [--oci-pull ref|archive] [--oci-out PATH] [--build sandlocker.toml] [--store DIR] [--orch-reconcile 模板DIR] [--orch-bench 模板DIR] [--pool-bench 模板DIR] [--gvisor-reconcile 模板DIR] [--abi-contract 模板DIR] [--q5-reconcile 模板DIR] [--gw-reconcile 模板DIR] [--pty-reconcile 模板DIR] [--exec-stream-reconcile 模板DIR] [--net-egress-reconcile 模板DIR] [--serve] [--gw-addr host:port] [--addr host:port] [--tick-secs N] [--template-root DIR] [--run-root DIR] [--pool-size N] [--pool-template NAME] [--hot-size N] [--gvisor] [--gvisor-bin PATH] [--no-netns] [--uid N] [--gid N] [--cycles N] [--json] [--hold-secs N]");
                 std::process::exit(2);
             }
         }

@@ -27,8 +27,12 @@
 
 use std::collections::HashMap;
 
+use std::sync::OnceLock;
+
 use serde_json::Value;
 use sl_store::Store;
+
+use crate::retention::{check_compat, Compat, Pin};
 
 /// 节点自报的容量（写在心跳键 `node/<id>` 的值里，随心跳刷新）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,12 +42,26 @@ pub struct Capacity {
     pub cpus: u64,
     /// 可用内存 MiB（`MemTotal`）。
     pub mem_mib: u64,
+    /// ADR-16：节点当前 guest 内核指纹（sha256 前 12 hex），与模板 manifest `adr16_key` 同口径。
+    pub kernel_version: String,
+    /// ADR-16：节点当前 Firecracker 版本（`firecracker --version` 首行）。
+    pub vmm_version: String,
+    /// ADR-16：节点保留的 N-1 旧内核指纹列表（仍可恢复旧快照，返回未打补丁警告）。
+    pub n1_kernels: Vec<String>,
 }
 
 impl Capacity {
     /// 心跳键的值。**保留 `addr` 字段**——W3 起就是这个形状，老节点的键仍要能读。
     pub fn to_json(&self) -> String {
-        format!(r#"{{"addr":"{}","cpus":{},"mem_mib":{}}}"#, self.addr, self.cpus, self.mem_mib)
+        serde_json::json!({
+            "addr": self.addr,
+            "cpus": self.cpus,
+            "mem_mib": self.mem_mib,
+            "kernel_version": self.kernel_version,
+            "vmm_version": self.vmm_version,
+            "n1_kernels": self.n1_kernels,
+        })
+        .to_string()
     }
     /// 解析心跳键的值。**缺 cpus/mem_mib 记 0**——那是 W3/W4 时期的老节点（或未升级的节点），
     /// 容量未知。未知容量在 [`place`] 里被**排除**而不是当成无限大：宁可不往它上面放，
@@ -54,6 +72,13 @@ impl Capacity {
             addr: v.get("addr").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             cpus: v.get("cpus").and_then(|x| x.as_u64()).unwrap_or(0),
             mem_mib: v.get("mem_mib").and_then(|x| x.as_u64()).unwrap_or(0),
+            kernel_version: v.get("kernel_version").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            vmm_version: v.get("vmm_version").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            n1_kernels: v
+                .get("n1_kernels")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default(),
         }
     }
 }
@@ -174,6 +199,69 @@ pub fn place(nodes: &[NodeLoad], vcpus: u64, mem_mib: u64, self_id: &str, p: Pol
     Some(fit[0].id.clone())
 }
 
+/// 该节点能否恢复某个快照 pin（ADR-16 兼容矩阵）。`Incompatible` 的节点直接排除。
+pub fn node_compatible(node: &NodeLoad, pin: &Pin) -> bool {
+    !matches!(
+        check_compat(pin, &node.cap.kernel_version, &node.cap.vmm_version, &node.cap.n1_kernels),
+        Compat::Incompatible(_)
+    )
+}
+
+/// 带 ADR-16 快照 pin 的放置：先按兼容矩阵过滤节点，再走 [`place`] 的容量/排序口径。
+/// `pin=None`（非预烘焙模板/无 manifest）等价于 [`place`]，零行为变化。
+pub fn place_with_pin(
+    nodes: &[NodeLoad],
+    vcpus: u64,
+    mem_mib: u64,
+    self_id: &str,
+    p: Policy,
+    pin: Option<&Pin>,
+) -> Option<String> {
+    match pin {
+        None => place(nodes, vcpus, mem_mib, self_id, p),
+        Some(pin) => {
+            let compat: Vec<NodeLoad> = nodes.iter().filter(|n| node_compatible(n, pin)).cloned().collect();
+            place(&compat, vcpus, mem_mib, self_id, p)
+        }
+    }
+}
+
+/// 兼容节点集合是否为空——用于区分「没有兼容版本的节点」（应拒绝恢复）与「兼容节点放不下」（退让本地）。
+pub fn any_compatible(nodes: &[NodeLoad], pin: &Pin) -> bool {
+    nodes.iter().any(|n| node_compatible(n, pin))
+}
+
+/// 节点落在 N-1 旧内核时返回「未打补丁 guest 内核」警告文本；精确匹配/不兼容返回 None。
+pub fn old_kernel_warning(node: &NodeLoad, pin: &Pin) -> Option<String> {
+    match check_compat(pin, &node.cap.kernel_version, &node.cap.vmm_version, &node.cap.n1_kernels) {
+        Compat::OldKernelWarn => Some(format!(
+            "目标节点 {} 使用 N-1 旧内核 {}（快照内核 {}）：恢复后 guest 内核未打补丁",
+            node.id, node.cap.kernel_version, pin.kernel_version
+        )),
+        _ => None,
+    }
+}
+
+/// 本节点版本（serve 启动时写入）：供本地创建的兼容警告使用。
+static LOCAL_VERSIONS: OnceLock<(String, String, Vec<String>)> = OnceLock::new();
+
+/// 设置本节点内核/VMM/N-1 版本（serve 启动时调一次）。
+pub fn set_local_versions(kernel_version: String, vmm_version: String, n1_kernels: Vec<String>) {
+    let _ = LOCAL_VERSIONS.set((kernel_version, vmm_version, n1_kernels));
+}
+
+/// 本节点对某快照 pin 是否属于 N-1 旧内核（本地创建时返回警告）。
+pub fn local_kernel_warning(pin: &Pin) -> Option<String> {
+    let (k, v, n1) = LOCAL_VERSIONS.get()?;
+    match check_compat(pin, k, v, n1) {
+        Compat::OldKernelWarn => Some(format!(
+            "本节点使用 N-1 旧内核 {k}（快照内核 {}）：恢复后 guest 内核未打补丁",
+            pin.kernel_version
+        )),
+        _ => None,
+    }
+}
+
 /// 本机容量（`nproc` / `MemTotal`）。读不到就记 0——**宁可让本节点在调度里被排除**，
 /// 也不要报一个猜的数字把实例塞过来。
 pub fn local_capacity(addr: &str) -> Capacity {
@@ -188,7 +276,14 @@ pub fn local_capacity(addr: &str) -> Capacity {
         })
         .map(|kb| kb / 1024)
         .unwrap_or(0);
-    Capacity { addr: addr.to_string(), cpus, mem_mib }
+    Capacity {
+        addr: addr.to_string(),
+        cpus,
+        mem_mib,
+        kernel_version: String::new(),
+        vmm_version: String::new(),
+        n1_kernels: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -199,7 +294,14 @@ mod tests {
     fn node(id: &str, cpus: u64, mem: u64, sandboxes: u64, vcpus: u64, used_mem: u64) -> NodeLoad {
         NodeLoad {
             id: id.into(),
-            cap: Capacity { addr: id.into(), cpus, mem_mib: mem },
+            cap: Capacity {
+                addr: id.into(),
+                cpus,
+                mem_mib: mem,
+                kernel_version: String::new(),
+                vmm_version: String::new(),
+                n1_kernels: Vec::new(),
+            },
             sandboxes,
             used_vcpus: vcpus,
             used_mem_mib: used_mem,
@@ -208,7 +310,14 @@ mod tests {
 
     #[test]
     fn capacity_json_roundtrip_and_legacy_key() {
-        let c = Capacity { addr: "127.0.0.1:7878".into(), cpus: 64, mem_mib: 131072 };
+        let c = Capacity {
+            addr: "127.0.0.1:7878".into(),
+            cpus: 64,
+            mem_mib: 131072,
+            kernel_version: "abc123def456".into(),
+            vmm_version: "Firecracker v1.16.1".into(),
+            n1_kernels: vec!["old123456789".into()],
+        };
         assert_eq!(Capacity::from_json(c.to_json().as_bytes()), c);
         // W3/W4 时期的老心跳键只有 addr——要能读，且容量记 0（→ 在 place 里被排除）。
         let legacy = Capacity::from_json(br#"{"addr":"10.0.0.1:7878"}"#);
@@ -275,7 +384,14 @@ mod tests {
     fn survey_accumulates_usage_per_owner() {
         let s = SqliteStore::open_in_memory().unwrap();
         for (id, cpus, mem) in [("n-a", 8u64, 8192u64), ("n-b", 16, 16384)] {
-            let cap = Capacity { addr: id.into(), cpus, mem_mib: mem };
+            let cap = Capacity {
+                addr: id.into(),
+                cpus,
+                mem_mib: mem,
+                kernel_version: String::new(),
+                vmm_version: String::new(),
+                n1_kernels: Vec::new(),
+            };
             sl_store::cluster::register_node(&s, id, cap.to_json().as_bytes(), 3600).unwrap();
         }
         // 两个沙箱在 a，一个在 b，外加一个归属未知的（不该记到任何人头上）。
@@ -296,6 +412,59 @@ mod tests {
         assert_eq!((b.sandboxes, b.used_vcpus, b.used_mem_mib), (1, 1, 128));
         // b 剩得多 → 选 b，即便请求是 a 收到的。
         assert_eq!(place(&loads, 2, 512, "n-a", Policy::default()).as_deref(), Some("n-b"));
+    }
+
+    fn node_with_ver(id: &str, cpus: u64, mem: u64, kernel: &str, vmm: &str, n1: &[&str]) -> NodeLoad {
+        NodeLoad {
+            id: id.into(),
+            cap: Capacity {
+                addr: id.into(),
+                cpus,
+                mem_mib: mem,
+                kernel_version: kernel.into(),
+                vmm_version: vmm.into(),
+                n1_kernels: n1.iter().map(|s| s.to_string()).collect(),
+            },
+            sandboxes: 0,
+            used_vcpus: 0,
+            used_mem_mib: 0,
+        }
+    }
+
+    #[test]
+    fn place_with_pin_filters_incompatible_nodes() {
+        let pin = Pin {
+            template_version: "t1".into(),
+            kernel_version: "k-new".into(),
+            vmm_version: "fc-1.16".into(),
+        };
+        let ns = [
+            node_with_ver("a", 8, 8192, "k-new", "fc-1.16", &[]),
+            node_with_ver("b", 8, 8192, "k-old", "fc-1.16", &[]), // 内核不在保留范围
+            node_with_ver("c", 8, 8192, "k-new", "fc-1.15", &[]), // VMM 不匹配
+        ];
+        assert_eq!(place_with_pin(&ns, 2, 512, "a", Policy::default(), Some(&pin)).as_deref(), Some("a"));
+        assert!(any_compatible(&ns, &pin));
+        // 只有不兼容节点 → 无候选（调用方据此拒绝恢复，而不是退回本地）
+        let bad = [node_with_ver("c", 8, 8192, "k-new", "fc-1.15", &[])];
+        assert!(!any_compatible(&bad, &pin));
+        assert_eq!(place_with_pin(&bad, 2, 512, "c", Policy::default(), Some(&pin)), None);
+    }
+
+    #[test]
+    fn place_with_pin_allows_n1_kernel_with_warning() {
+        let pin = Pin {
+            template_version: "t1".into(),
+            kernel_version: "k-old".into(),
+            vmm_version: "fc-1.16".into(),
+        };
+        let ns = [node_with_ver("a", 8, 8192, "k-new", "fc-1.16", &["k-old"])];
+        assert_eq!(place_with_pin(&ns, 2, 512, "a", Policy::default(), Some(&pin)).as_deref(), Some("a"));
+        assert!(any_compatible(&ns, &pin));
+        assert!(old_kernel_warning(&ns[0], &pin).unwrap().contains("未打补丁"));
+        // 精确匹配时不告警
+        let pin_ok = Pin { kernel_version: "k-new".into(), ..pin };
+        assert!(old_kernel_warning(&ns[0], &pin_ok).is_none());
     }
 
     /// 存活集为空（单机 SQLite 未注册 / etcd 里一个节点都没有）→ 无处可放，调用方退回本地。

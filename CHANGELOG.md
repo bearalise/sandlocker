@@ -50,6 +50,16 @@ review: `docs/design/M2出口评审.md`.
   endpoint IPs on 443 plus 853, not private/obscure DoH); TTL/CDN drift is absorbed by re-resolution
   per query + 60 s TTL sweep; IPv4/A records only; no strict SNI mode. See
   `docs/design/域名白名单与DNS审计.md`.
+- **Compatibility-aware placement + N-1 kernel retention (M3 W10 remainder)** — node heartbeat now
+  publishes the current guest-kernel fingerprint, the Firecracker version, and the retained N-1
+  kernel fingerprints (`node/<id>`). The scheduler filters candidates against the template's ADR-16
+  snapshot pin before capacity ranking: VMM must match exactly; the kernel must match or be in the
+  node's N-1 list. If a non-empty cluster has no compatible node, create returns **409** instead of
+  silently falling back to an incompatible local node. Restoring on an N-1 kernel succeeds and adds
+  a `kernel_warning` field to the create response (plus a log warning) stating the guest kernel is
+  unpatched. `scripts/build-kernel.sh` preserves the previous kernel as `build/kernel/vmlinux.prev`
+  (auto-detected by `--serve`; `--prev-kernel <path>` can be repeated for explicit N-1 kernels).
+  Still open: `--rebuild-all` template rebuild and byte-accurate storage metering.
 - **OTLP distributed tracing — M3-Q5 now fully met** — `--otlp-endpoint <url>` exports spans as
   OTLP/HTTP-JSON, so one sandbox create is **one trace**: `POST /v1/sandboxes` → `schedule` →
   `relay.create` → `node.create` on the chosen node → `rootfs.copy` / `vmm.api_ready` /

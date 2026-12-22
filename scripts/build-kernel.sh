@@ -115,6 +115,16 @@ if [ "$(head -c4 "$OUT" | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then
   exit 1
 fi
 echo "[build-kernel] 产物已确认为未压缩 ELF vmlinux"
+# N-1 内核保留（ADR-16）：升级前把当前 vmlinux 指向的旧版本记到 vmlinux.prev。
+# 旧版本文件本身按版本号留存，这里只维护「上一版」软链；sl-node --serve 会自动探测
+# <kernel 同目录>/vmlinux.prev 作为 N-1 内核上报，也可用 --prev-kernel 显式指定。
+if [ -L "$BUILD_DIR/vmlinux" ]; then
+  OLD_TARGET="$(readlink "$BUILD_DIR/vmlinux")"
+  if [ "$OLD_TARGET" != "vmlinux-${VERSION}" ] && [ -f "$BUILD_DIR/$OLD_TARGET" ]; then
+    ln -sf "$OLD_TARGET" "$BUILD_DIR/vmlinux.prev"
+    echo "[build-kernel] 保留 N-1 内核: $OLD_TARGET → vmlinux.prev"
+  fi
+fi
 ln -sf "vmlinux-${VERSION}" "$BUILD_DIR/vmlinux"
 sha256sum "$OUT" > "$OUT.sha256"
 {

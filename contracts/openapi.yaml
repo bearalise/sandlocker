@@ -536,6 +536,11 @@ components:
         forked_from:
           type: string
           description: M2 W9：fork 得来时为父沙箱 id（直接 create 则无）
+        kernel_warning:
+          type: string
+          description: >
+            M3 W10（ADR-16）：仅当本地恢复落在节点保留的 N-1 旧内核上时返回——提示 guest 内核
+            未打补丁；精确匹配或非预烘焙模板时不出现。
         pool_hit:
           type: boolean
         hot_hit:
