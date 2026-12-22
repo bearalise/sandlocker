@@ -27,6 +27,10 @@ review: `docs/design/M2出口评审.md`.
 ### Added
 
 #### M3 Beta (clustering + multi-tenancy)
+- **CLI pause / resume / fork** — `sandlocker pause <id>`, `sandlocker resume <id>`, and
+  `sandlocker fork <id> [--ttl N] [--idle N]` now expose the M2 snapshot lifecycle from the CLI
+  (matching REST/SDK), forwarding the global `--api-key` when set. Verified against a live daemon
+  (create → pause → fork → resume → exec).
 - **CLI API-Key auth** — `sandlocker` now accepts a global `--api-key <key>` (or
   `SANDLOCKER_API_KEY`) and sends `Authorization: Bearer <key>` on every request, so the CLI works
   against a daemon started with `--require-auth` (e.g. `start.sh`). Verified against a live

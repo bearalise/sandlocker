@@ -40,6 +40,9 @@ fn run(args: &[String]) -> i32 {
         "run" => cmd_run(&opts, sub),
         "ps" => cmd_ps(&opts),
         "exec" => cmd_exec(&opts, sub),
+        "pause" => cmd_pause(&opts, sub),
+        "resume" => cmd_resume(&opts, sub),
+        "fork" => cmd_fork(&opts, sub),
         "expose" => cmd_expose(&opts, sub),
         "unexpose" => cmd_unexpose(&opts, sub),
         "logs" => cmd_logs(&opts, sub),
@@ -76,6 +79,9 @@ fn usage() {
          \x20                                                              建沙箱→执行→打印→销毁（跑完即焚）\n\
          \x20 ps [--json]                                                  列运行中沙箱\n\
          \x20 exec <id> -- <cmd...>                                        在沙箱内执行命令\n\
+         \x20 pause <id>                                                   暂停沙箱（打快照）\n\
+         \x20 resume <id>                                                  恢复暂停的沙箱\n\
+         \x20 fork <id> [--ttl N] [--idle N]                               从暂停的沙箱 fork 新沙箱\n\
          \x20 expose <id> <guest-port> [--host-port N] [--bind ADDR]       暴露 VM 内端口（稳定地址 L4 透传）\n\
          \x20 unexpose <id> <guest-port>                                   撤销端口暴露\n\
          \x20 logs <id>                                                    打印沙箱串口/引导日志\n\
@@ -311,6 +317,50 @@ fn cmd_exec(opts: &Opts, sub: &[String]) -> Result<i32, String> {
     print!("{out}");
     eprint!("{err}");
     Ok(exit)
+}
+
+/// `pause <id>`：暂停沙箱（落快照）。
+fn cmd_pause(opts: &Opts, sub: &[String]) -> Result<i32, String> {
+    let id = sub.first().ok_or("用法: sandlocker pause <id>")?;
+    let (code, resp) = http(&opts.addr, "POST", &format!("/v1/sandboxes/{id}/pause"), Some("{}"), "application/json", opts.api_key.as_deref())?;
+    if code != 200 {
+        return Err(format!("pause 失败（HTTP {code}）: {resp}"));
+    }
+    println!("{resp}");
+    Ok(0)
+}
+
+/// `resume <id>`：恢复暂停的沙箱。
+fn cmd_resume(opts: &Opts, sub: &[String]) -> Result<i32, String> {
+    let id = sub.first().ok_or("用法: sandlocker resume <id>")?;
+    let (code, resp) = http(&opts.addr, "POST", &format!("/v1/sandboxes/{id}/resume"), Some("{}"), "application/json", opts.api_key.as_deref())?;
+    if code != 200 {
+        return Err(format!("resume 失败（HTTP {code}）: {resp}"));
+    }
+    println!("{resp}");
+    Ok(0)
+}
+
+/// `fork <id> [--ttl N] [--idle N]`：从暂停的沙箱 fork 新沙箱。
+fn cmd_fork(opts: &Opts, sub: &[String]) -> Result<i32, String> {
+    let mut a = sub.to_vec();
+    let ttl = take_flag(&mut a, "--ttl");
+    let idle = take_flag(&mut a, "--idle");
+    let id = a.first().ok_or("用法: sandlocker fork <id> [--ttl N] [--idle N]")?;
+    let mut obj = serde_json::Map::new();
+    if let Some(t) = ttl.and_then(|s| s.parse::<i64>().ok()) {
+        obj.insert("ttl".into(), serde_json::Value::from(t));
+    }
+    if let Some(i) = idle.and_then(|s| s.parse::<i64>().ok()) {
+        obj.insert("idle".into(), serde_json::Value::from(i));
+    }
+    let body = serde_json::Value::Object(obj).to_string();
+    let (code, resp) = http(&opts.addr, "POST", &format!("/v1/sandboxes/{id}/fork"), Some(&body), "application/json", opts.api_key.as_deref())?;
+    if code != 201 {
+        return Err(format!("fork 失败（HTTP {code}）: {resp}"));
+    }
+    println!("{resp}");
+    Ok(0)
 }
 
 /// `expose <id> <guest-port> [--host-port N] [--bind ADDR]`：暴露 VM 内端口为稳定地址（L4 透传）。
