@@ -10,7 +10,8 @@
 #     deny（默认）仍 rootless。
 #   - 上行网卡自动探测默认路由 dev；可 --uplink <iface> 显式指定。
 #   - guest DNS 默认 1.1.1.1，可用环境变量 SL_BUILD_DNS 覆盖（NAT 会把 UDP53 出 uplink）。
-#   - 构建期无 whitelist 强制（本 PR 只做 allow-all；whitelist 真 gate 待独立 PR）。
+#   - 三档：deny（离线）/ allow-all（全出口）/ whitelist（仅允许 host:port；IPv4 走 nft allow4/allowport，
+#     域名走 DNS resolver + dns4 动态放行）。whitelist 与 allow-all 均需 root，非 root fail-closed。
 
 name = "py-egress"
 from = "docker://python:3.12-slim"
@@ -24,7 +25,7 @@ run = [
 
 start_cmd = "sleep 86400"
 
-# 构建期真出口（对照：deny=离线；whitelist=本 PR 未强制，仍离线）。
+# 构建期真出口（对照：deny=离线；whitelist=仅 whitelist 列表放行）。
 build_network = "allow-all"
 
 # python:slim 装依赖后偏大，给足内存避免预烘焙 OOM（默认 128M）。

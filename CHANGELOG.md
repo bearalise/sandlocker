@@ -50,6 +50,14 @@ review: `docs/design/M2出口评审.md`.
   endpoint IPs on 443 plus 853, not private/obscure DoH); TTL/CDN drift is absorbed by re-resolution
   per query + 60 s TTL sweep; IPv4/A records only; no strict SNI mode. See
   `docs/design/域名白名单与DNS审计.md`.
+- **Build-time `build_network = "whitelist"` enforced (M2-Q8 / ADR-19)** — the build sandbox now
+  runs the same live topology as `allow-all` (netns + veth + tap + host NAT) but behind a per-sandbox
+  nftfw gate defaulting to drop. `whitelist` entries are `host:port`: IPv4 entries are written to
+  the existing `allow4`/`allowport` sets, and domain entries use the M3 W11 DNS resolver + `dns4`
+  dynamic set (all 53 queries DNAT-hijacked; DoH/DoT mitigation applied). Non-root builds
+  fail-closed for both `whitelist` and `allow-all`; `deny` stays rootless/offline. Manifest already
+  records the whitelist and the entry format is validated at parse time. Known limit: build-time DNS
+  queries are not written to the runtime audit store.
 - **Compatibility-aware placement + N-1 kernel retention (M3 W10 remainder)** — node heartbeat now
   publishes the current guest-kernel fingerprint, the Firecracker version, and the retained N-1
   kernel fingerprints (`node/<id>`). The scheduler filters candidates against the template's ADR-16

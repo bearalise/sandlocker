@@ -17,10 +17,10 @@
 //! 与 ADR-16「快照按 模板版本×内核×VMM 键」一致），而 manifest 另记**输出内容摘要** content_digest
 //! （rootfs+vmstate+mem 的 sha256）并由签名覆盖——产物仍是内容可验证 + 已签名。
 //!
-//! build_network（FR-3.3/ADR-19，三档可配）：本周**解析/校验/入 manifest**。`deny`（默认）= 构建
-//! 沙箱无 netns、真离线，端到端可跑；`allow-all`/`whitelist` = 记录白名单元数据。真实出口 gate
-//! （veth+NAT + W5 nftfw 策略表接进 live 路径）随 jailer-netns 落地——与 W5 同一延后块；本周构建
-//! 沙箱一律无 egress，故 RUN 步骤不得依赖联网（示例模板走离线命令）。
+//! build_network（FR-3.3/ADR-19，三档可配）：`deny`（默认）= 构建沙箱无 netns、真离线（rootless）；
+//! `allow-all` = root 下起 netns+veth+NAT 全出口；`whitelist` = root 下起同一出口拓扑 + per-sandbox
+//! nftfw 门禁（默认 drop）：`host:port` 条目中 IPv4 走 allow4/allowport，域名走 DNS resolver +
+//! dns4 动态集合（与运行时 M3 W11 同一机制）；非 root 对两档真出口均 fail-closed。
 
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
@@ -36,6 +36,7 @@ use crate::{
     abspath, exec, hex, host_random, kill_group, request, spawn_with_log, wait_api_ready,
     wait_guest, Config, GUEST_CID, GUEST_MAC,
 };
+use crate::dns;
 use crate::netlive;
 use sl_proto::{Request, Response};
 use sl_store::{SqliteStore, Store};
@@ -162,6 +163,12 @@ pub fn build(cfg: &Config, toml_path: &Path) -> Result<(), String> {
             "build_network 取值 deny|allow-all|whitelist，得到 {:?}",
             tmpl.build_network
         ));
+    }
+    if tmpl.build_network == "whitelist" {
+        if tmpl.whitelist.is_empty() {
+            return Err("build_network=whitelist 需要非空 whitelist（host:port 列表）".into());
+        }
+        classify_whitelist(&tmpl.whitelist)?;
     }
     if !(1..=32).contains(&tmpl.vcpu) {
         return Err(format!("vcpu 取值 1..=32，得到 {}", tmpl.vcpu));
@@ -401,35 +408,70 @@ pub fn build(cfg: &Config, toml_path: &Path) -> Result<(), String> {
 /// build_network × root → 出口决策（纯逻辑，无 root/shell 副作用，便于单测）。
 #[derive(Debug, PartialEq, Eq)]
 enum NetPlan {
-    Offline,      // deny / whitelist：构建期离线
-    Egress,       // allow-all + root：拉起真出口
-    RootRequired, // allow-all 但非 root：fail-closed
+    Offline,      // deny：构建期离线
+    Whitelist,    // whitelist + root：真出口 + nft 门禁（IP:port / 域名白名单）
+    Egress,       // allow-all + root：拉起真出口（无过滤）
+    RootRequired, // whitelist/allow-all 但非 root：fail-closed
 }
 
 fn net_plan(build_network: &str, root: bool) -> Result<NetPlan, String> {
     match build_network {
-        "deny" | "whitelist" => Ok(NetPlan::Offline),
+        "deny" => Ok(NetPlan::Offline),
+        "whitelist" if root => Ok(NetPlan::Whitelist),
+        "whitelist" => Ok(NetPlan::RootRequired),
         "allow-all" if root => Ok(NetPlan::Egress),
         "allow-all" => Ok(NetPlan::RootRequired),
         other => Err(format!("build_network 未知取值: {other:?}")),
     }
 }
 
-fn setup_build_net(cfg: &Config, tmpl: &Template, id: &str) -> Result<Option<netlive::LiveNet>, String> {
+/// 解析 whitelist 条目（`host:port`）并分类：IPv4 → 直接写 nft allow4/allowport；
+/// 其余 host 视作域名 → 走 DNS resolver + dns4 动态放行（与运行时 M3 W11 同机制）。
+fn classify_whitelist(entries: &[String]) -> Result<(Vec<(String, u16)>, Vec<String>), String> {
+    let mut ips: Vec<(String, u16)> = Vec::new();
+    let mut domains: Vec<String> = Vec::new();
+    for raw in entries {
+        let e = raw.trim();
+        let (host, port_s) = e
+            .rsplit_once(':')
+            .ok_or_else(|| format!("whitelist 条目须为 host:port，得到 {raw:?}"))?;
+        let port: u16 = port_s
+            .parse()
+            .map_err(|_| format!("whitelist 端口非法（{raw:?}）"))?;
+        if host.is_empty() || host.contains('/') || host.contains(char::is_whitespace) {
+            return Err(format!("whitelist host 非法: {raw:?}"));
+        }
+        if host.parse::<std::net::Ipv4Addr>().is_ok() {
+            ips.push((host.to_string(), port));
+        } else {
+            let d = dns::normalize_domain(host);
+            if d.is_empty() {
+                return Err(format!("whitelist 域名非法: {raw:?}"));
+            }
+            if !domains.contains(&d) {
+                domains.push(d);
+            }
+        }
+    }
+    Ok((ips, domains))
+}
+
+/// 构建沙箱的 live 网络句柄（whitelist 额外持 resolver，收尾时先停线程再拆网）。
+struct BuildNet {
+    net: netlive::LiveNet,
+    resolver: Option<dns::DnsResolver>,
+    /// whitelist 含域名时 guest 的 nameserver 指向 netns 网关（nft 把 53 DNAT 到 resolver）。
+    dns_server: Option<String>,
+}
+
+fn setup_build_net(cfg: &Config, tmpl: &Template, id: &str) -> Result<Option<BuildNet>, String> {
     let root = unsafe { libc::geteuid() } == 0;
     match net_plan(&tmpl.build_network, root)? {
-        NetPlan::Offline => {
-            if tmpl.build_network == "whitelist" {
-                eprintln!(
-                    "[build] 注意：build_network=whitelist 本 PR 未强制（构建期仍离线）；需真出口请用 allow-all。\
-                     白名单已记入 manifest，真 gate 待独立 PR。"
-                );
-            }
-            Ok(None)
-        }
-        NetPlan::RootRequired => {
-            Err("build_network=allow-all 需 root（ip/nft/netns 建 netns+NAT）；请 sudo，或改用 deny".into())
-        }
+        NetPlan::Offline => Ok(None),
+        NetPlan::RootRequired => Err(format!(
+            "build_network={} 需 root（ip/nft/netns 建 netns+NAT）；请 sudo，或改用 deny",
+            tmpl.build_network
+        )),
         NetPlan::Egress => {
             let uplink = cfg
                 .uplink
@@ -446,7 +488,78 @@ fn setup_build_net(cfg: &Config, tmpl: &Template, id: &str) -> Result<Option<net
                     net.gateway_ip()
                 );
             }
-            Ok(Some(net))
+            Ok(Some(BuildNet { net, resolver: None, dns_server: None }))
+        }
+        NetPlan::Whitelist => {
+            let uplink = cfg
+                .uplink
+                .clone()
+                .or_else(|| netlive::detect_uplink(root))
+                .ok_or_else(|| "未能确定上行网卡（--uplink <dev>）".to_string())?;
+            let ns = netlive::ns_for(id);
+            let net = netlive::LiveNet::up(id, &ns, &uplink, root)?;
+            let table = netlive::table_for(id);
+            let gate = match netlive::gate_up(&ns, &table, root, /*hook_forward=*/ true) {
+                Ok(g) => g,
+                Err(e) => {
+                    net.down();
+                    return Err(format!("build whitelist 门禁失败: {e}"));
+                }
+            };
+            let (ips, domains) = classify_whitelist(&tmpl.whitelist)?;
+            for (ip, port) in &ips {
+                if let Err(e) = gate.add_allow(ip, *port) {
+                    let _ = gate.teardown();
+                    net.down();
+                    return Err(format!("build whitelist 放行 {ip}:{port} 失败: {e}"));
+                }
+            }
+            let mut resolver: Option<dns::DnsResolver> = None;
+            let mut dns_server: Option<String> = None;
+            if !domains.is_empty() {
+                let dcfg = dns::DnsCfg {
+                    sandbox_id: id.to_string(),
+                    netns: ns.clone(),
+                    table: table.clone(),
+                    root,
+                    hook_forward: true,
+                    allow_domains: domains.clone(),
+                    overrides: Default::default(),
+                    upstream: None,
+                    store: None,
+                    audit_actor: None,
+                };
+                let r = match dns::DnsResolver::start(dcfg) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = gate.teardown();
+                        net.down();
+                        return Err(format!("build whitelist DNS resolver 启动失败: {e}"));
+                    }
+                };
+                resolver = Some(r);
+                let doh: Vec<String> = dns::DEFAULT_DOH_IPS.iter().map(|s| s.to_string()).collect();
+                if let Err(e) = gate.set_dns_redirect(net.gateway_ip(), dns::RESOLVER_PORT, &doh) {
+                    if let Some(r) = resolver.take() {
+                        r.stop();
+                    }
+                    let _ = gate.teardown();
+                    net.down();
+                    return Err(format!("build whitelist DNS 劫持规则安装失败: {e}"));
+                }
+                dns_server = Some(net.gateway_ip().to_string());
+            }
+            if !cfg.json {
+                eprintln!(
+                    "[build] whitelist 出口：netns={ns} tap={} guest={}→gw {} NAT→{uplink} 允许 IP×{} 域名×{}",
+                    net.tap(),
+                    net.guest_ip(),
+                    net.gateway_ip(),
+                    ips.len(),
+                    domains.len()
+                );
+            }
+            Ok(Some(BuildNet { net, resolver, dns_server }))
         }
     }
 }
@@ -454,8 +567,11 @@ fn setup_build_net(cfg: &Config, tmpl: &Template, id: &str) -> Result<Option<net
 /// allow-all：eth0/默认路由由内核 IP autoconfig（boot_args `ip=`）配好，guest 内无需任何网络工具；
 /// 这里只补 `/etc/resolv.conf`（内核 autoconfig 不设 DNS）。默认 1.1.1.1，`SL_BUILD_DNS` 可覆盖；
 /// NAT 会把 UDP53 masquerade 出 uplink。只用 `/bin/sh` + `printf`（重定向）——minimal 镜像亦具备。
-fn configure_guest_dns(stream: &mut UnixStream) -> Result<(), String> {
-    let dns = std::env::var("SL_BUILD_DNS").unwrap_or_else(|_| "1.1.1.1".into());
+fn configure_guest_dns(stream: &mut UnixStream, dns_server: Option<&str>) -> Result<(), String> {
+    let dns = dns_server
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("SL_BUILD_DNS").ok())
+        .unwrap_or_else(|| "1.1.1.1".into());
     let resolv = format!("printf 'nameserver %s\\n' '{dns}' > /etc/resolv.conf");
     let (rc, _o, e) = exec(stream, &resolv)?;
     if rc != 0 {
@@ -492,7 +608,7 @@ fn run_build_phase(
         &vsock,
         tmpl.vcpu,
         tmpl.mem_mib,
-        net.as_ref(),
+        net.as_ref().map(|b| &b.net),
     )?;
 
     // RUN 步骤可能很慢（pip/npm/apt/编译；联网下载尤甚）——放宽 vsock exec 读超时（boot_and_connect 默认 30s
@@ -510,9 +626,9 @@ fn run_build_phase(
         // D5 不变量（前）：base rootfs 不得预置 machine-id（ADR-12，否则克隆共享身份）
         assert_no_identity(&mut stream, "构建前 base rootfs")?;
 
-        // allow-all：eth0/路由已由内核 ip= autoconfig 配好；这里补 DNS（须在 RUN 之前，令联网 RUN 可解析）。
-        if net.is_some() {
-            configure_guest_dns(&mut stream)?;
+        // allow-all / whitelist：eth0/路由已由内核 ip= autoconfig 配好；这里补 DNS（须在 RUN 之前）。
+        if let Some(bn) = &net {
+            configure_guest_dns(&mut stream, bn.dns_server.as_deref())?;
         }
 
         // COPY（base64 分块经 exec 注入，避开 ARG_MAX）
@@ -553,8 +669,11 @@ fn run_build_phase(
     let _ = std::fs::remove_file(&api_host);
     let _ = std::fs::remove_file(&vsock);
     // 兜底清 netns（成功/失败都清；LiveNet::up 自身也幂等 down 兜底）。
-    if let Some(n) = &net {
-        n.down();
+    if let Some(mut bn) = net {
+        if let Some(r) = bn.resolver.take() {
+            r.stop();
+        }
+        bn.net.down();
     }
     result
 }
@@ -1038,15 +1157,30 @@ mod tests {
 
     #[test]
     fn net_plan_by_mode_and_root() {
-        // deny / whitelist：无论 root 与否都离线
+        // deny 恒离线；whitelist/allow-all 需 root（非 root fail-closed）
         assert_eq!(net_plan("deny", false).unwrap(), NetPlan::Offline);
         assert_eq!(net_plan("deny", true).unwrap(), NetPlan::Offline);
-        assert_eq!(net_plan("whitelist", true).unwrap(), NetPlan::Offline);
-        // allow-all：root → 拉出口；非 root → fail-closed（RootRequired）
+        assert_eq!(net_plan("whitelist", true).unwrap(), NetPlan::Whitelist);
+        assert_eq!(net_plan("whitelist", false).unwrap(), NetPlan::RootRequired);
         assert_eq!(net_plan("allow-all", true).unwrap(), NetPlan::Egress);
         assert_eq!(net_plan("allow-all", false).unwrap(), NetPlan::RootRequired);
         // 未知取值 → Err（DSL 校验也拦，双保险）
         assert!(net_plan("bogus", true).is_err());
+    }
+
+    #[test]
+    fn classify_whitelist_splits_ip_and_domain() {
+        let (ips, domains) = classify_whitelist(&[
+            "1.2.3.4:443".into(),
+            "pypi.org:443".into(),
+            "files.pythonhosted.org:443".into(),
+            "PyPI.org.:443".into(),
+        ])
+        .unwrap();
+        assert_eq!(ips, vec![("1.2.3.4".to_string(), 443)]);
+        assert_eq!(domains, vec!["pypi.org".to_string(), "files.pythonhosted.org".to_string()]);
+        assert!(classify_whitelist(&["no-port".into()]).is_err());
+        assert!(classify_whitelist(&["host:notaport".into()]).is_err());
     }
 
     #[test]
