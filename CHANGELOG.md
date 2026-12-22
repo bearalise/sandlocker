@@ -27,6 +27,12 @@ review: `docs/design/M2出口评审.md`.
 ### Added
 
 #### M3 Beta (clustering + multi-tenancy)
+- **CLI + SDK `allow_domains` support (TS 0.5.1 / Python 0.2.1)** — the domain allowlist is now
+  reachable from user-facing clients: `sandlocker run <template> --network egress --allow-domain
+  pypi.org --allow-domain '*.pythonhosted.org' -- <cmd...>` (repeatable, requires `--network
+  egress`); TypeScript `Sandbox.create(..., { network: "egress", allowDomains: [...] })`; Python
+  `Sandbox.create(..., network="egress", allow_domains=[...])`. Values are passed through as
+  `allow_domains` in `POST /v1/sandboxes`; the server validates them.
 - **Domain allowlist + DNS audit (ADR-20, M3-Q8, W11)** — `POST /v1/sandboxes` now accepts an
   optional `allow_domains: string[]` (valid only with `network: "egress"`). When given, the egress
   sandbox switches from open egress to **default-deny + domain allowlist**: all UDP/TCP 53 queries

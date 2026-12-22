@@ -37,6 +37,11 @@ export interface CreateOptions {
    * （npm/pip install，开放出口）。egress 仅 FC 后端 + 守护 root，且走冷启动（比恢复慢）、不进池。
    */
   network?: "none" | "egress";
+  /**
+   * 域名粒度出口白名单（ADR-20，M3 W11）：仅 `network: "egress"` 合法；给出后 egress 从开放
+   * 出口切为默认拒绝 + 域名白名单（DNS 劫持 + 动态 IP 集合）。
+   */
+  allowDomains?: string[];
   addr?: string;
   client?: Client;
   /** M3 W6 多租户 API Key（`Authorization: Bearer`）；缺省取环境变量 `SANDLOCKER_API_KEY`。 */
@@ -71,6 +76,7 @@ export class Sandbox {
     if (opts.mem != null) body.mem = Math.trunc(opts.mem);
     if (opts.env && Object.keys(opts.env).length > 0) body.env = { ...opts.env };
     if (opts.network && opts.network !== "none") body.network = opts.network;
+    if (opts.allowDomains && opts.allowDomains.length > 0) body.allow_domains = [...opts.allowDomains];
     const resp = await c.createSandbox(body);
     const id = resp?.id;
     if (!id) throw new ApiError(201, `create 响应缺 id: ${JSON.stringify(resp)}`);

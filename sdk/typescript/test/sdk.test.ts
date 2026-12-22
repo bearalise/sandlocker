@@ -53,6 +53,7 @@ function startFakeDaemon(): Promise<{ addr: string; close: () => Promise<void>; 
               ttl_deadline: 1000 + (b.ttl ?? 300),
               labels: b.env ?? {},
               network: b.network ?? "none", // 回显以便断言 SDK 透传 network 选项
+              allow_domains: b.allow_domains ?? [],
             });
             return send(res, 201, meta);
           }
@@ -280,6 +281,24 @@ test("create：network 选项透传到 body（none 不发 / egress 发）", asyn
     assert.equal(d.state.sandboxes.get(a.id).network, "none"); // 缺省不发 → 守护默认 none
     const b = await Sandbox.create("hello", { addr: d.addr, network: "egress" });
     assert.equal(d.state.sandboxes.get(b.id).network, "egress");
+    await a.kill();
+    await b.kill();
+  } finally {
+    await d.close();
+  }
+});
+
+test("create：allowDomains 选项透传到 allow_domains（缺省不发）", async () => {
+  const d = await startFakeDaemon();
+  try {
+    const a = await Sandbox.create("hello", { addr: d.addr });
+    assert.deepEqual(d.state.sandboxes.get(a.id).allow_domains, []);
+    const b = await Sandbox.create("hello", {
+      addr: d.addr,
+      network: "egress",
+      allowDomains: ["pypi.org", "*.pythonhosted.org"],
+    });
+    assert.deepEqual(d.state.sandboxes.get(b.id).allow_domains, ["pypi.org", "*.pythonhosted.org"]);
     await a.kill();
     await b.kill();
   } finally {

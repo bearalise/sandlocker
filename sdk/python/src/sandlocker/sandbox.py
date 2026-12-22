@@ -60,6 +60,7 @@ class Sandbox:
         mem=None,
         env=None,
         network=None,
+        allow_domains=None,
         addr=DEFAULT_ADDR,
         client=None,
         api_key=None,
@@ -74,6 +75,8 @@ class Sandbox:
         env     : dict[str,str]，注入为沙箱 labels/元数据。
         network : "none"（默认）| "egress"。egress = 冷启动带 NIC 可出站（npm/pip install，
                   开放出口）；仅 FC 后端 + 守护 root，且走冷启动（比恢复慢）、不进池。
+        allow_domains : list[str]，仅 network="egress" 合法；给出后 egress 切为默认拒绝 + 域名白名单
+                  （DNS 劫持 + 动态 IP 集合，M3 W11 / ADR-20）。
         """
         c = client or Client(addr=addr, api_key=api_key)
         body = {"template": template, "ttl": int(timeout)}
@@ -87,6 +90,8 @@ class Sandbox:
             body["env"] = dict(env)
         if network and network != "none":
             body["network"] = network
+        if allow_domains:
+            body["allow_domains"] = list(allow_domains)
         resp = c.create_sandbox(body)
         sid = resp.get("id")
         if not sid:

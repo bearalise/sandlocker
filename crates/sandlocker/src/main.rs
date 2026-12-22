@@ -71,7 +71,8 @@ fn usage() {
          \x20 up [--addr H:P] [--db F] [--template-root D] [--run-root D]  起本地守护（前台，Ctrl-C 退出）\n\
          \x20 build <file.sandlocker.toml> [--json]                        构建模板（预烘焙快照入库）\n\
          \x20 build --rebuild-all [--json]                                从已注册 manifest 的源 TOML 重建全部模板（ADR-16）\n\
-         \x20 run <template> [--ttl N] [--idle N] -- <cmd...>              建沙箱→执行→打印→销毁（跑完即焚）\n\
+         \x20 run <template> [--ttl N] [--idle N] [--network none|egress]\n\
+         \x20     [--allow-domain D]... -- <cmd...>                          建沙箱→执行→打印→销毁（跑完即焚）\n\
          \x20 ps [--json]                                                  列运行中沙箱\n\
          \x20 exec <id> -- <cmd...>                                        在沙箱内执行命令\n\
          \x20 expose <id> <guest-port> [--host-port N] [--bind ADDR]       暴露 VM 内端口（稳定地址 L4 透传）\n\
@@ -128,6 +129,15 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 取出所有形如 `--flag value` 的重复项（保持出现顺序）。
+fn take_all_flags(args: &mut Vec<String>, flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some(v) = take_flag(args, flag) {
+        out.push(v);
+    }
+    out
 }
 
 /// 分离 `-- <cmd...>` 之后的命令向量，返回 (前置位置参数, cmd 向量)。
@@ -203,19 +213,32 @@ fn cmd_build(sub: &[String]) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
-/// `run <template> [--ttl N --idle N] -- <cmd...>`：建→exec→打印→销毁（US-7 跑完即焚）。
+/// `run <template> [--ttl N --idle N] [--network none|egress] [--allow-domain D]... -- <cmd...>`：
+/// 建→exec→打印→销毁（US-7 跑完即焚）。
 fn cmd_run(opts: &Opts, sub: &[String]) -> Result<i32, String> {
     let (head, cmdv) = split_double_dash(sub);
     let mut head = head;
     let ttl = take_flag(&mut head, "--ttl");
     let idle = take_flag(&mut head, "--idle");
-    let template = head.first().ok_or("用法: sandlocker run <template> [--ttl N --idle N] -- <cmd...>")?;
+    let network = take_flag(&mut head, "--network");
+    let allow_domains = take_all_flags(&mut head, "--allow-domain");
+    if let Some(n) = &network {
+        if n != "none" && n != "egress" {
+            return Err(format!("--network 取值 none|egress，得到 {n:?}"));
+        }
+    }
+    if !allow_domains.is_empty() && network.as_deref() != Some("egress") {
+        return Err("--allow-domain 需同时给 --network egress".into());
+    }
+    let template = head.first().ok_or(
+        "用法: sandlocker run <template> [--ttl N --idle N] [--network none|egress] [--allow-domain D]... -- <cmd...>",
+    )?;
     if cmdv.is_empty() {
         return Err("缺少要执行的命令（`-- <cmd...>`）".into());
     }
 
     // 建沙箱
-    let body = build_create_body(template, ttl.as_deref(), idle.as_deref());
+    let body = build_create_body(template, ttl.as_deref(), idle.as_deref(), network.as_deref(), &allow_domains);
     let (code, resp) = http(&opts.addr, "POST", "/v1/sandboxes", Some(&body), "application/json")?;
     if code != 201 {
         return Err(format!("创建沙箱失败（HTTP {code}）: {resp}"));
@@ -366,7 +389,13 @@ fn exec_once(addr: &str, id: &str, cmdv: &[String]) -> Result<(i32, String, Stri
 }
 
 /// 建沙箱请求体（纯逻辑，单测）。
-fn build_create_body(template: &str, ttl: Option<&str>, idle: Option<&str>) -> String {
+fn build_create_body(
+    template: &str,
+    ttl: Option<&str>,
+    idle: Option<&str>,
+    network: Option<&str>,
+    allow_domains: &[String],
+) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("template".into(), serde_json::Value::String(template.to_string()));
     if let Some(t) = ttl.and_then(|s| s.parse::<i64>().ok()) {
@@ -374,6 +403,17 @@ fn build_create_body(template: &str, ttl: Option<&str>, idle: Option<&str>) -> S
     }
     if let Some(i) = idle.and_then(|s| s.parse::<i64>().ok()) {
         obj.insert("idle".into(), serde_json::Value::from(i));
+    }
+    if let Some(n) = network {
+        if n != "none" {
+            obj.insert("network".into(), serde_json::Value::String(n.to_string()));
+        }
+    }
+    if !allow_domains.is_empty() {
+        obj.insert(
+            "allow_domains".into(),
+            serde_json::Value::Array(allow_domains.iter().cloned().map(serde_json::Value::String).collect()),
+        );
     }
     serde_json::Value::Object(obj).to_string()
 }
@@ -527,12 +567,30 @@ mod tests {
 
     #[test]
     fn create_body_minimal_and_full() {
-        assert_eq!(build_create_body("hello", None, None), r#"{"template":"hello"}"#);
-        let full = build_create_body("hello", Some("300"), Some("120"));
+        assert_eq!(build_create_body("hello", None, None, None, &[]), r#"{"template":"hello"}"#);
+        let full = build_create_body("hello", Some("300"), Some("120"), None, &[]);
         let v: serde_json::Value = serde_json::from_str(&full).unwrap();
         assert_eq!(v["template"], "hello");
         assert_eq!(v["ttl"], 300);
         assert_eq!(v["idle"], 120);
+        let egress = build_create_body(
+            "hello",
+            None,
+            None,
+            Some("egress"),
+            &["pypi.org".to_string(), "*.pythonhosted.org".to_string()],
+        );
+        let v: serde_json::Value = serde_json::from_str(&egress).unwrap();
+        assert_eq!(v["network"], "egress");
+        assert_eq!(v["allow_domains"][0], "pypi.org");
+        assert_eq!(v["allow_domains"][1], "*.pythonhosted.org");
+    }
+
+    #[test]
+    fn take_all_flags_preserves_order() {
+        let mut a = sv(&["hello", "--allow-domain", "a.example", "--allow-domain", "b.example", "--ttl", "60"]);
+        assert_eq!(take_all_flags(&mut a, "--allow-domain"), sv(&["a.example", "b.example"]));
+        assert_eq!(a, sv(&["hello", "--ttl", "60"]));
     }
 
     #[test]

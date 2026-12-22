@@ -95,6 +95,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "total_ms": 123,
                 "labels": req.get("env", {}),
                 "network": req.get("network", "none"),  # 回显以便断言 SDK 透传
+                "allow_domains": req.get("allow_domains", []),
             }
             self.state.sandboxes[sid] = meta
             return self._json(201, meta)
@@ -262,6 +263,21 @@ class SdkTest(unittest.TestCase):
             self.assertEqual(d.state.sandboxes[a.id]["network"], "none")  # 缺省不发
             b = Sandbox.create(template="hello", network="egress", addr=d.addr)
             self.assertEqual(d.state.sandboxes[b.id]["network"], "egress")
+            a.kill()
+            b.kill()
+
+    def test_create_allow_domains_option(self):
+        with FakeDaemon() as d:
+            a = Sandbox.create(template="hello", addr=d.addr)
+            self.assertEqual(d.state.sandboxes[a.id]["allow_domains"], [])
+            b = Sandbox.create(
+                template="hello", network="egress",
+                allow_domains=["pypi.org", "*.pythonhosted.org"], addr=d.addr,
+            )
+            self.assertEqual(
+                d.state.sandboxes[b.id]["allow_domains"],
+                ["pypi.org", "*.pythonhosted.org"],
+            )
             a.kill()
             b.kill()
 
