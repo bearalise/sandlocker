@@ -102,6 +102,8 @@ cleanup() {
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
   sleep 1
   for p in "${PIDS[@]}"; do kill -9 "$p" 2>/dev/null || true; done
+  # 守护被 -9 杀掉时其 Firecracker 子进程不会随之退出——按本脚本 run-root 路径一并收掉。
+  pkill -9 -f "$WORK/n" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -124,6 +126,12 @@ else
   say "构建模板 $TEMPLATE ..."
   ( cd "$REPO_ROOT" && "$SL_NODE" --build "examples/$TEMPLATE.sandlocker.toml" --json ) >&2 || {
     emit '{"metric":"cluster_topology","skipped":true,"reason":"template-build-failed"}'; exit 0; }
+
+  # 模板构建写进本地 SQLite（build/templates/sl.db），而集群守护读的是 etcd——
+  # 不迁移的话三守护会以「模板未注册」拒绝创建（2026-12-22 实跑暴露）。
+  say "迁移模板注册表 SQLite→etcd（cluster init）..."
+  ( cd "$REPO_ROOT" && "$SL_NODE" --cluster-init --store build/templates/sl.db --etcd "$ETCD" ) >&2 || {
+    emit '{"metric":"cluster_topology","skipped":true,"reason":"cluster-init-failed"}'; exit 0; }
 
   rm -rf "$WORK"; mkdir -p "$WORK"
   OWN_CLUSTER=1
@@ -295,10 +303,13 @@ say "③ 杀一个节点，等 leader 回收（租约 TTL=${LEASE_TTL}s，预算
 kill_owner() {
   [ "$OWNER_IDX" -ge 0 ] || return 1
   if [ "$OWN_CLUSTER" = 1 ]; then
-    # 本机模式：node_id 是 addr#pid，直接杀那个 pid。
+    # 本机模式：node_id 是 addr#pid，直接杀那个 pid；同时收掉该节点名下遗留的 Firecracker 子进程
+    # （-9 不会触发守护的优雅清理，否则会留下孤儿 VMM 占着 KVM/内存）。
     local pid="${OWNER##*#}"
-    [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null && return 0
-    return 1
+    [ -n "$pid" ] || return 1
+    kill -9 "$pid" 2>/dev/null || return 1
+    pkill -9 -f "$WORK/n${OWNER_IDX}/run" 2>/dev/null || true
+    return 0
   fi
   # 接管模式：须给 CLUSTER_KILL_SSH（与 CLUSTER_REPLICAS **同序**）才能杀远端守护。
   [ -n "${CLUSTER_KILL_SSH:-}" ] || return 1

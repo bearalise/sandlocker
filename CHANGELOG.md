@@ -76,6 +76,13 @@ review: `docs/design/M2出口评审.md`.
   unpatched. `scripts/build-kernel.sh` preserves the previous kernel as `build/kernel/vmlinux.prev`
   (auto-detected by `--serve`; `--prev-kernel <path>` can be repeated for explicit N-1 kernels).
   Still open: `--rebuild-all` template rebuild and byte-accurate storage metering.
+- **bench-cluster real-daemon fixes** — `scripts/bench/bench-cluster.sh` now migrates the SQLite
+  template registry into etcd (`--cluster-init`) before starting the three replicas; without it
+  creates failed with `模板未注册` on a fresh etcd. Simulating node failure now also kills the dead
+  node's Firecracker children (a `kill -9` of the daemon does not reap them). Verified locally with
+  real daemons + real VMs: scheduler spread creates across three owners, cross-node pause/resume
+  worked, dead-node reclaim completed in 14–16 s, leader failover occurred when the leader was
+  killed, and no Firecracker/daemon processes remained afterward.
 - **OTLP distributed tracing — M3-Q5 now fully met** — `--otlp-endpoint <url>` exports spans as
   OTLP/HTTP-JSON, so one sandbox create is **one trace**: `POST /v1/sandboxes` → `schedule` →
   `relay.create` → `node.create` on the chosen node → `rootfs.copy` / `vmm.api_ready` /
