@@ -390,6 +390,13 @@ pub fn build(cfg: &Config, toml_path: &Path) -> Result<(), String> {
     store
         .put(&format!("template/{}/latest", tmpl.name), version.as_bytes(), None)
         .map_err(|e| format!("写 store（latest）失败: {e}"))?;
+    let _ = crate::audit::record(
+        &store,
+        "build",
+        "build_template",
+        &format!("{}@{}", tmpl.name, version),
+        201,
+    );
 
     // ── 输出 ──
     if cfg.json {
@@ -697,6 +704,13 @@ fn run_build_phase(
     // id = 产物目录（name/version 唯一），netlive 内部会 hash 成短名，天然避免并发构建的 netns/iface 撞名。
     let build_id = dir.to_string_lossy();
     let net = setup_build_net(cfg, tmpl, &build_id)?;
+    // ADR-19 全程审计：构建 RUN 步骤结果写入同一 append-only 审计 store（actor="build"）。
+    let db_path = cfg.store.clone().unwrap_or_else(|| PathBuf::from("build/templates/sl.db"));
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("建 store 目录失败: {e}"))?;
+    }
+    let audit_store = SqliteStore::open(db_path.to_str().ok_or("store 路径非 UTF-8")?)
+        .map_err(|e| format!("打开构建审计 store 失败: {e}"))?;
     let (mut child, _api, mut stream) = boot_and_connect(
         cfg,
         &api_host,
@@ -740,8 +754,16 @@ fn run_build_phase(
         write_build_env(&mut stream, merged_env, merged_workdir, merged_user)?;
 
         // RUN（依次执行，任一非 0 即 fail-fast；此时已可用镜像 PATH/WORKDIR）
+        let ver = dir.file_name().and_then(|s| s.to_str()).unwrap_or("?");
         for (i, step) in tmpl.run.iter().enumerate() {
             let (code, out, err) = exec(&mut stream, step)?;
+            let _ = crate::audit::record(
+                &audit_store,
+                "build",
+                "build_run",
+                &format!("{}@{}/step{}", tmpl.name, ver, i + 1),
+                if code == 0 { 200 } else { 500 },
+            );
             if !cfg.json && !out.trim().is_empty() {
                 print!("{out}");
             }

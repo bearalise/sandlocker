@@ -47,6 +47,11 @@ review: `docs/design/M2出口评审.md`.
   as FC snapshots) and unsealed on resume. Storage metering counts the checkpoint directory /
   sealed archive recursively.
   `--gvisor-reconcile`/`--q5-reconcile` and the backend compatibility matrix now handle both modes.
+- **Build-time audit trail (ADR-19)** — each template RUN step now writes an append-only audit
+  entry (`action=build_run`, `target=<name>@<version>/stepN`, code 200/500), and a successful build
+  records `action=build_template` (`target=<name>@<version>`, code 201), alongside the existing
+  build-time DNS audit entries (`actor=build`). All go to the template store and are queryable via
+  `GET /v1/audit`.
 - **Domain allowlist + DNS audit (ADR-20, M3-Q8, W11)** — `POST /v1/sandboxes` now accepts an
   optional `allow_domains: string[]` (valid only with `network: "egress"`). When given, the egress
   sandbox switches from open egress to **default-deny + domain allowlist**: all UDP/TCP 53 queries
