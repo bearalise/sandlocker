@@ -33,6 +33,10 @@ review: `docs/design/M2出口评审.md`.
   egress`); TypeScript `Sandbox.create(..., { network: "egress", allowDomains: [...] })`; Python
   `Sandbox.create(..., network="egress", allow_domains=[...])`. Values are passed through as
   `allow_domains` in `POST /v1/sandboxes`; the server validates them.
+- **Snapshot encryption end-to-end on real Firecracker (M3 W9 remainder)** — `--q5-reconcile`
+  combined with `--snap-kms-key` now asserts on a real VM that pause writes `vmstate.enc`/`mem.enc`
+  and removes the plaintext files, and that resume consumes/cleans the encrypted snapshot; the CI
+  `pause-resume` job runs both the plaintext and encrypted passes.
 - **Domain allowlist + DNS audit (ADR-20, M3-Q8, W11)** — `POST /v1/sandboxes` now accepts an
   optional `allow_domains: string[]` (valid only with `network: "egress"`). When given, the egress
   sandbox switches from open egress to **default-deny + domain allowlist**: all UDP/TCP 53 queries

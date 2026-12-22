@@ -384,6 +384,13 @@ jobs:
           echo "$q" | grep -q '"clone_entropy":true' || { echo "::error::克隆熵复验未过"; exit 1; }
           echo "$q" | grep -q '"pass":true' || { echo "::error::M2-Q5 未 pass"; exit 1; }
           echo "M2-Q5 PASS：pause/resume 用户 API + fork 克隆熵（reinit 后身份必异）+ 零残留 + 能力门控"
+          # M3 W9（ADR-15）端到端：真 FC pause → 密文落盘 → fork/resume（q5_reconcile 在 KMS 开启时
+          # 额外断言 .enc 落盘/明文抹除/恢复后密文清理）。
+          ./target/release/sl-node --snap-kms-init build/run/q5-kms.key
+          qk=$(./target/release/sl-node --q5-reconcile "build/templates/hello/$ver" --snap-kms-key build/run/q5-kms.key --json)
+          echo "$qk"
+          echo "$qk" | grep -q '"pass":true' || { echo "::error::M3 W9 快照加密端到端未 pass"; exit 1; }
+          echo "M3 W9 PASS：真 FC pause → 密文落盘 → fork/resume"
 
   # M2-Q6（M2 W10）：数据面网关（ADR-22）——一次性 HMAC 签名 URL + 无状态验签 + exec/端口经 ticket
   #   换直连 + 端口暴露（FR-3.3，外部访问 VM 内部）+ 零残留。fc 走恢复需 /dev/kvm。KVM 缺失则 skip。

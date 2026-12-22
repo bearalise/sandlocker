@@ -1227,6 +1227,19 @@ pub fn q5_reconcile(cfg: &Config, template: &Path) -> Result<(), String> {
     ensure(paused_state, "② state 未置 paused")?;
     ensure(orch.exec_target(&a.id).is_none(), "② paused 沙箱仍可 exec（应拒）")?;
     log("② pause A：state=paused + 不可 exec ✓");
+    // M3 W9（ADR-15）：真 FC pause → 密文落盘。开启 KMS 时 pause 必须产出 .enc 且明文已抹除。
+    if cfg.snap_kms_key.is_some() {
+        let d = orch.dir_of(&a.id).ok_or("② 取实例目录失败")?;
+        ensure(
+            d.join("vmstate.enc").is_file() && d.join("mem.enc").is_file(),
+            "② 快照未密封为 vmstate.enc/mem.enc（加密未生效）",
+        )?;
+        ensure(
+            !d.join("vmstate").exists() && !d.join("mem").exists(),
+            "② pause 后仍残留明文 vmstate/mem",
+        )?;
+        log("② pause 加密：vmstate.enc/mem.enc 落盘 + 明文已抹除 ✓");
+    }
 
     // ③ fork A ×2 → B/C（从 A 的 paused 快照派生）
     let b = orch.fork(&a.id, &spec)?;
@@ -1246,6 +1259,14 @@ pub fn q5_reconcile(cfg: &Config, template: &Path) -> Result<(), String> {
     ensure(running_state, "④ resume 后 state 未置 running")?;
     ensure(orch.exec_target(&a.id).is_some(), "④ resume 后仍不可 exec")?;
     log(&format!("④ resume A：state=running + machine_id={a1}"));
+    if cfg.snap_kms_key.is_some() {
+        let d = orch.dir_of(&a.id).ok_or("④ 取实例目录失败")?;
+        ensure(
+            !d.join("vmstate.enc").exists() && !d.join("mem.enc").exists(),
+            "④ resume 后密文快照未被消费清理",
+        )?;
+        log("④ resume 加密：密文快照已解封并清理 ✓");
+    }
 
     // ⑤ 克隆熵：machine-id A0/A1/B/C 两两互异；两 fork(B/C) 的 rng/session-key 互异（reinit 生效）
     let mids = [a.machine_id.clone(), a1.clone(), b.machine_id.clone(), c.machine_id.clone()];
