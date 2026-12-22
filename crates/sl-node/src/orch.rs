@@ -151,7 +151,6 @@ impl<'a> Orch<'a> {
                 cfg.gvisor_bin.clone(),
                 run_root.to_path_buf(),
                 cfg.gvisor_rootful,
-                cfg.snap_kms_key.is_some(),
             )));
         }
         // M3 W9（ADR-15）：给了 `--snap-kms-key` 才启用快照加密。**显式开关**，不静默生效——
@@ -882,12 +881,7 @@ fn gvisor_runnable(cfg: &Config, template: &Path) -> Result<bool, String> {
     let probe_root = cfg.workdir.join("gvisor-probe");
     let _ = std::fs::remove_dir_all(&probe_root);
     std::fs::create_dir_all(&probe_root).map_err(|e| format!("建 gVisor probe 目录失败: {e}"))?;
-    let mut be = GvisorBackend::new(
-        cfg.gvisor_bin.clone(),
-        probe_root.clone(),
-        cfg.gvisor_rootful,
-        cfg.snap_kms_key.is_some(),
-    );
+    let mut be = GvisorBackend::new(cfg.gvisor_bin.clone(), probe_root.clone(), cfg.gvisor_rootful);
     let verdict = match be.create(template, &SandboxSpec::default()) {
         Ok(bc) => {
             be.destroy(&bc.id);
@@ -1344,9 +1338,20 @@ pub fn q5_reconcile(cfg: &Config, template: &Path) -> Result<(), String> {
         if gv_pause {
             orch.pause(&g.id)?;
             ensure(orch.exec_target(&g.id).is_none(), "⑦ gVisor paused 后仍可 exec")?;
+            if cfg.snap_kms_key.is_some() {
+                let d = orch.dir_of(&g.id).ok_or("⑦ gVisor 取 bundle 目录失败")?;
+                ensure(
+                    d.join("checkpoint.tar.enc").is_file() && !d.join("checkpoint").exists(),
+                    "⑦ gVisor checkpoint 未密封为 .enc 或仍残留明文目录",
+                )?;
+            }
             let mid2 = orch.resume(&g.id)?;
             ensure(mid2 != g.machine_id, "⑦ gVisor resume 未换发新 machine_id")?;
             ensure(orch.exec_target(&g.id).is_some(), "⑦ gVisor resume 后不可 exec")?;
+            if cfg.snap_kms_key.is_some() {
+                let d = orch.dir_of(&g.id).ok_or("⑦ gVisor 取 bundle 目录失败")?;
+                ensure(!d.join("checkpoint.tar.enc").exists(), "⑦ gVisor resume 后密文 checkpoint 未清理")?;
+            }
             log("⑦ gVisor(rootful) pause/resume 可用 + 新 machine_id ✓");
         } else {
             match orch.pause(&g.id) {

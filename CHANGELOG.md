@@ -42,9 +42,10 @@ review: `docs/design/M2出口评审.md`.
   into `<bundle>/checkpoint` and deletes the stopped container state; `resume` runs
   `runsc restore --detach` and mints a fresh machine-id token. Rootless mode keeps an empty
   capability set because `runsc restore` rejects rootless mode. `snapshot_fork` and
-  `prebake_snapshot` remain unclaimed (clone-entropy and prebake semantics not implemented);
-  when `--snap-kms-key` is enabled the capability is not declared because gVisor checkpoints are
-  not yet sealed under SLSNAP1. Storage metering counts the checkpoint directory recursively.
+  `prebake_snapshot` remain unclaimed (clone-entropy and prebake semantics not implemented).
+  With `--snap-kms-key` the checkpoint directory is tarred and sealed under SLSNAP1 (same KEK/format
+  as FC snapshots) and unsealed on resume. Storage metering counts the checkpoint directory /
+  sealed archive recursively.
   `--gvisor-reconcile`/`--q5-reconcile` and the backend compatibility matrix now handle both modes.
 - **Domain allowlist + DNS audit (ADR-20, M3-Q8, W11)** — `POST /v1/sandboxes` now accepts an
   optional `allow_domains: string[]` (valid only with `network: "egress"`). When given, the egress

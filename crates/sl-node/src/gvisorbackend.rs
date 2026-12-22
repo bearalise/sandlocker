@@ -12,12 +12,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
 use crate::backend::{BackendCreate, Capabilities, Capability, ExecTarget, SandboxBackend, UNSUPPORTED_BY_BACKEND};
 use crate::orch::SandboxSpec;
+use crate::snapcrypt::{self, SnapKey};
 use crate::{abspath, hex, host_random};
 
 struct GvInst {
@@ -39,13 +41,13 @@ pub struct GvisorBackend {
     global_args: Vec<String>,
     /// rootful 模式（非 `--rootless`）：runsc checkpoint/restore 仅在 rootful 下可用。
     rootful: bool,
-    /// 快照加密是否开启（当前 gVisor checkpoint 未接入 SLSNAP1，加密开启时不声明 pause_resume）。
-    encrypted: bool,
+    /// M3 W9：本次快照操作的密钥（`--snap-kms-key`）；Some 时 checkpoint 目录 tar 后按 SLSNAP1 密封。
+    snap_key: Option<Arc<SnapKey>>,
     live: HashMap<String, GvInst>,
 }
 
 impl GvisorBackend {
-    pub fn new(runsc_bin: PathBuf, run_root: PathBuf, rootful: bool, encrypted: bool) -> Self {
+    pub fn new(runsc_bin: PathBuf, run_root: PathBuf, rootful: bool) -> Self {
         let state_root = run_root.join(".gvisor-state");
         let rootfs_cache = run_root.join(".gvisor-rootfs");
         let mut global_args = vec![
@@ -62,7 +64,7 @@ impl GvisorBackend {
         }
         global_args.push("--platform=systrap".to_string());
         global_args.push("--network=none".to_string());
-        Self { runsc_bin, run_root, rootfs_cache, global_args, rootful, encrypted, live: HashMap::new() }
+        Self { runsc_bin, run_root, rootfs_cache, global_args, rootful, snap_key: None, live: HashMap::new() }
     }
 
     /// runsc 是否可用（`runsc --version` 成功）。供 Orch 决定是否注册本后端。
@@ -155,9 +157,9 @@ impl SandboxBackend for GvisorBackend {
 
     fn capabilities(&self) -> Capabilities {
         // M3 后续：rootful gVisor 支持 checkpoint/restore → 声明 pause_resume；
-        // rootless 的 `runsc restore` 不受支持，能力集保持空；快照加密尚未接入 gVisor checkpoint，
-        // 开启 --snap-kms-key 时也不声明（避免产出未加密的暂停快照）。
-        if self.rootful && !self.encrypted {
+        // rootless 的 `runsc restore` 不受支持，能力集保持空。checkpoint 目录在 --snap-kms-key
+        // 开启时经 tar + SLSNAP1 密封（与 FC 快照同 KEK/格式）。
+        if self.rootful {
             Capabilities::with(&[Capability::PauseResume])
         } else {
             Capabilities::empty()
@@ -249,9 +251,13 @@ impl SandboxBackend for GvisorBackend {
         })
     }
 
+    fn set_snapshot_key(&mut self, key: Option<Arc<SnapKey>>) {
+        self.snap_key = key;
+    }
+
     /// pause（rootful）：`runsc checkpoint` 落盘 → 删除已停止的容器状态；resume 时 restore。
     fn pause(&mut self, id: &str) -> Result<(), String> {
-        if !self.rootful || self.encrypted {
+        if !self.rootful {
             return Err(format!("{UNSUPPORTED_BY_BACKEND}: gVisor 当前模式无 pause_resume"));
         }
         let inst = self.live.get(id).ok_or_else(|| format!("未知沙箱 {id}"))?;
@@ -261,6 +267,7 @@ impl SandboxBackend for GvisorBackend {
         let bundle = inst.bundle.clone();
         let checkpoint = inst.checkpoint.clone();
         let _ = std::fs::remove_dir_all(&checkpoint);
+        let _ = std::fs::remove_file(bundle.join("checkpoint.tar.enc"));
         let out = Command::new(&self.runsc_bin)
             .args(&self.global_args)
             .arg("checkpoint")
@@ -291,16 +298,20 @@ impl SandboxBackend for GvisorBackend {
                 String::from_utf8_lossy(&del.stderr).trim()
             ));
         }
-        let _ = bundle;
+        // 开启快照加密时：tar + SLSNAP1 密封并抹明文；失败则尝试从明文 checkpoint 恢复运行态。
+        if let Err(e) = self.seal_checkpoint(&bundle, &checkpoint) {
+            let _ = self.restore_from_checkpoint(&bundle, &checkpoint, id);
+            return Err(format!("gVisor checkpoint 密封失败（已尝试恢复运行态）: {e}"));
+        }
         if let Some(i) = self.live.get_mut(id) {
             i.paused = true;
         }
         Ok(())
     }
 
-    /// resume（rootful）：`runsc restore` 从 checkpoint 目录拉起，换发新 machine_id token。
+    /// resume（rootful）：`runsc restore` 从 checkpoint 拉起，换发新 machine_id token。
     fn resume(&mut self, id: &str) -> Result<String, String> {
-        if !self.rootful || self.encrypted {
+        if !self.rootful {
             return Err(format!("{UNSUPPORTED_BY_BACKEND}: gVisor 当前模式无 pause_resume"));
         }
         let (bundle, checkpoint, paused) = {
@@ -310,31 +321,10 @@ impl SandboxBackend for GvisorBackend {
         if !paused {
             return Err(format!("resume: 沙箱 {id} 未暂停"));
         }
-        let log = std::fs::File::create(bundle.join("restore.log"))
-            .map_err(|e| format!("建 gVisor restore.log 失败: {e}"))?;
-        let status = Command::new(&self.runsc_bin)
-            .args(&self.global_args)
-            .arg("restore")
-            .arg("--image-path")
-            .arg(&checkpoint)
-            .arg("--bundle")
-            .arg(&bundle)
-            .arg("--detach")
-            .arg(id)
-            .stdin(std::process::Stdio::null())
-            .stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log)
-            .status()
-            .map_err(|e| format!("runsc restore 启动失败: {e}"))?;
-        if !status.success() {
-            let tail = std::fs::read_to_string(bundle.join("restore.log")).unwrap_or_default();
-            return Err(format!(
-                "runsc restore 失败（rc={:?}）: {}",
-                status.code(),
-                tail.lines().last().unwrap_or("")
-            ));
-        }
+        self.unseal_checkpoint(&bundle, &checkpoint)?;
+        self.restore_from_checkpoint(&bundle, &checkpoint, id)?;
         let _ = std::fs::remove_dir_all(&checkpoint);
+        let _ = std::fs::remove_file(bundle.join("checkpoint.tar.enc"));
         let mut mid = [0u8; 16];
         host_random(&mut mid);
         let machine_id = hex(&mid);
@@ -355,6 +345,75 @@ impl SandboxBackend for GvisorBackend {
 }
 
 impl GvisorBackend {
+    /// 把 checkpoint 目录 tar 成单文件并按 SLSNAP1 密封；成功后抹掉明文目录。
+    fn seal_checkpoint(&self, bundle: &Path, checkpoint: &Path) -> Result<(), String> {
+        let Some(k) = &self.snap_key else { return Ok(()) };
+        let tar = bundle.join("checkpoint.tar");
+        let enc = bundle.join("checkpoint.tar.enc");
+        let _ = std::fs::remove_file(&tar);
+        let _ = std::fs::remove_file(&enc);
+        let f = std::fs::File::create(&tar).map_err(|e| format!("建 checkpoint.tar 失败: {e}"))?;
+        let mut b = tar::Builder::new(f);
+        b.append_dir_all(".", checkpoint).map_err(|e| format!("打包 checkpoint 失败: {e}"))?;
+        b.into_inner()
+            .map_err(|e| format!("收尾 checkpoint.tar 失败: {e}"))?
+            .sync_all()
+            .map_err(|e| format!("fsync checkpoint.tar 失败: {e}"))?;
+        snapcrypt::encrypt_file(&tar, &enc, &k.kek, &k.kek_id)?;
+        snapcrypt::shred(&tar)?;
+        std::fs::remove_dir_all(checkpoint).map_err(|e| format!("清 checkpoint 明文失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 若存在密文 checkpoint.tar.enc，解封回明文 checkpoint 目录。
+    fn unseal_checkpoint(&self, bundle: &Path, checkpoint: &Path) -> Result<(), String> {
+        let enc = bundle.join("checkpoint.tar.enc");
+        if !enc.exists() {
+            return Ok(());
+        }
+        let Some(k) = &self.snap_key else {
+            return Err("checkpoint 已加密但未提供快照密钥（--snap-kms-key）".into());
+        };
+        let tar = bundle.join("checkpoint.tar");
+        snapcrypt::decrypt_file(&enc, &tar, &k.kek)?;
+        let _ = std::fs::remove_file(&enc);
+        std::fs::create_dir_all(checkpoint).map_err(|e| format!("建 checkpoint 目录失败: {e}"))?;
+        let f = std::fs::File::open(&tar).map_err(|e| format!("打开 checkpoint.tar 失败: {e}"))?;
+        let mut ar = tar::Archive::new(f);
+        ar.unpack(checkpoint).map_err(|e| format!("解包 checkpoint.tar 失败: {e}"))?;
+        let _ = std::fs::remove_file(&tar);
+        Ok(())
+    }
+
+    /// 以已存在的 checkpoint 目录恢复容器（resume 与 pause 加密失败回滚共用）。
+    fn restore_from_checkpoint(&self, bundle: &Path, checkpoint: &Path, id: &str) -> Result<(), String> {
+        let log = std::fs::File::create(bundle.join("restore.log"))
+            .map_err(|e| format!("建 gVisor restore.log 失败: {e}"))?;
+        let status = Command::new(&self.runsc_bin)
+            .args(&self.global_args)
+            .arg("restore")
+            .arg("--image-path")
+            .arg(checkpoint)
+            .arg("--bundle")
+            .arg(bundle)
+            .arg("--detach")
+            .arg(id)
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log)
+            .status()
+            .map_err(|e| format!("runsc restore 启动失败: {e}"))?;
+        if !status.success() {
+            let tail = std::fs::read_to_string(bundle.join("restore.log")).unwrap_or_default();
+            return Err(format!(
+                "runsc restore 失败（rc={:?}）: {}",
+                status.code(),
+                tail.lines().last().unwrap_or("")
+            ));
+        }
+        Ok(())
+    }
+
     /// 幂等拆除：kill KILL → delete --force → 删 bundle（忽略各步错误）。
     fn destroy_by_bundle(&self, id: &str, bundle: &Path) -> Result<(), String> {
         let _ = Command::new(&self.runsc_bin).args(&self.global_args).arg("kill").arg(id).arg("KILL").output();

@@ -38,7 +38,7 @@ pub fn dir_snapshot_mib(dir: &std::path::Path) -> Option<u64> {
         rd.flatten().map(|e| tree_bytes(&e.path())).fold(0u64, |a, b| a.saturating_add(b))
     }
     let mut bytes = 0u64;
-    for name in ["vmstate", "mem", "vmstate.enc", "mem.enc"] {
+    for name in ["vmstate", "mem", "vmstate.enc", "mem.enc", "checkpoint.tar.enc"] {
         if let Ok(md) = std::fs::metadata(dir.join(name)) {
             bytes = bytes.saturating_add(md.len());
         }
