@@ -66,8 +66,8 @@ review: `docs/design/M2出口评审.md`.
   the existing `allow4`/`allowport` sets, and domain entries use the M3 W11 DNS resolver + `dns4`
   dynamic set (all 53 queries DNAT-hijacked; DoH/DoT mitigation applied). Non-root builds
   fail-closed for both `whitelist` and `allow-all`; `deny` stays rootless/offline. Manifest already
-  records the whitelist and the entry format is validated at parse time. Known limit: build-time DNS
-  queries are not written to the runtime audit store.
+  records the whitelist and the entry format is validated at parse time. Build-time DNS queries are
+  written to the same append-only audit store as runtime queries (actor=`build`).
 - **`--rebuild-all` + byte-accurate snapshot storage metering (M3 W10 remainder)** — template
   manifests now record the source TOML text and its build-context directory. `sl-node --rebuild-all`
   (and `sandlocker build --rebuild-all [--json]`) reads every registered template's latest manifest

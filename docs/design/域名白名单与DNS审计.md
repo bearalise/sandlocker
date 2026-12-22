@@ -74,7 +74,7 @@ egress 链：ip daddr @dns4 accept；其余默认 drop
 - **TTL / CDN 漂移**：由 resolver 持续重解析 + 60s TTL 消化，属于时间窗口内的收敛，不是瞬时强一致。
 - **仅支持 IPv4 / A 记录**：AAAA 等非 A 查询返回 NOERROR 空答案，不提供 IPv6 出口。
 - **无 SNI 严格模式**：当前只做 DNS 解析结果动态放行，不做 TLS SNI 级强制。
-- 仅 FC 后端 + root；构建期 `build_network = "whitelist"` 已强制（同一套 nft 门禁 + DNS resolver；`whitelist` 条目为 `host:port`，IPv4 走 allow4/allowport、域名走 dns4；构建期 DNS 查询暂未写入审计 store）。
+- 仅 FC 后端 + root；构建期 `build_network = "whitelist"` 已强制（同一套 nft 门禁 + DNS resolver；`whitelist` 条目为 `host:port`，IPv4 走 allow4/allowport、域名走 dns4；构建期 DNS 查询也写入同一 append-only 审计 store，actor=`build`）。
 
 ## 运维注意事项
 

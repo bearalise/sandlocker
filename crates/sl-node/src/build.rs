@@ -24,6 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -524,6 +525,14 @@ fn setup_build_net(cfg: &Config, tmpl: &Template, id: &str) -> Result<Option<Bui
             let mut resolver: Option<dns::DnsResolver> = None;
             let mut dns_server: Option<String> = None;
             if !domains.is_empty() {
+                // M3 W11：构建期 DNS 查询也写入 append-only 审计（ADR-19 全程审计；与运行时共用
+                // 同一 store / audit/ 键空间，daemon 的 GET /v1/audit 可查，actor 记 "build"）。
+                let db_path = cfg.store.clone().unwrap_or_else(|| PathBuf::from("build/templates/sl.db"));
+                if let Some(parent) = db_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("建 store 目录失败: {e}"))?;
+                }
+                let db_str = db_path.to_str().ok_or("store 路径非 UTF-8")?;
+                let audit_store = SqliteStore::open(db_str).map_err(|e| format!("打开审计 store 失败: {e}"))?;
                 let dcfg = dns::DnsCfg {
                     sandbox_id: id.to_string(),
                     netns: ns.clone(),
@@ -533,8 +542,8 @@ fn setup_build_net(cfg: &Config, tmpl: &Template, id: &str) -> Result<Option<Bui
                     allow_domains: domains.clone(),
                     overrides: Default::default(),
                     upstream: None,
-                    store: None,
-                    audit_actor: None,
+                    store: Some(Arc::new(audit_store)),
+                    audit_actor: Some("build".into()),
                 };
                 let r = match dns::DnsResolver::start(dcfg) {
                     Ok(r) => r,
