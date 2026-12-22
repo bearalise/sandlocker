@@ -66,7 +66,7 @@ fn run(args: &[String]) -> i32 {
 fn usage() {
     eprintln!(
         "sandlocker — SandLocker 沙箱 CLI\n\
-         \n用法: sandlocker [--addr host:port] [--json] <命令> [参数]\n\
+         \n用法: sandlocker [--addr host:port] [--api-key K] [--json] <命令> [参数]\n\
          \n命令:\n\
          \x20 up [--addr H:P] [--db F] [--template-root D] [--run-root D]  起本地守护（前台，Ctrl-C 退出）\n\
          \x20 build <file.sandlocker.toml> [--json]                        构建模板（预烘焙快照入库）\n\
@@ -88,12 +88,15 @@ fn usage() {
 struct Opts {
     addr: String,
     json: bool,
+    /// M3 W6：多租户 API Key（`--api-key` 或 SANDLOCKER_API_KEY）→ Authorization: Bearer。
+    api_key: Option<String>,
 }
 
 /// 剥离全局 `--addr`/`--json`，其余按序返回给子命令。
 fn parse_global(args: &[String]) -> Result<(Opts, Vec<String>), String> {
     let mut addr = std::env::var("SANDLOCKER_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string());
     let mut json = false;
+    let mut api_key = std::env::var("SANDLOCKER_API_KEY").ok().filter(|k| !k.is_empty());
     let mut rest = Vec::new();
     let mut i = 0;
     // 只在遇到子命令前解析全局标志；子命令之后的一律透传（避免吃掉 run/exec 的 `--`）。
@@ -106,6 +109,10 @@ fn parse_global(args: &[String]) -> Result<(Opts, Vec<String>), String> {
                     i += 1;
                     addr = args.get(i).ok_or("--addr 缺少参数值")?.clone();
                 }
+                "--api-key" => {
+                    i += 1;
+                    api_key = Some(args.get(i).ok_or("--api-key 缺少参数值")?.clone());
+                }
                 "--json" => json = true,
                 _ => {
                     seen_cmd = true;
@@ -117,7 +124,7 @@ fn parse_global(args: &[String]) -> Result<(Opts, Vec<String>), String> {
         }
         i += 1;
     }
-    Ok((Opts { addr, json }, rest))
+    Ok((Opts { addr, json, api_key }, rest))
 }
 
 /// 取形如 `--flag value` 的值；命中则移除这两项。
@@ -255,15 +262,15 @@ fn cmd_run(opts: &Opts, sub: &[String]) -> Result<i32, String> {
         backend.as_deref(),
         &required_caps,
     );
-    let (code, resp) = http(&opts.addr, "POST", "/v1/sandboxes", Some(&body), "application/json")?;
+    let (code, resp) = http(&opts.addr, "POST", "/v1/sandboxes", Some(&body), "application/json", opts.api_key.as_deref())?;
     if code != 201 {
         return Err(format!("创建沙箱失败（HTTP {code}）: {resp}"));
     }
     let id = json_str(&resp, "id").ok_or_else(|| format!("创建响应无 id: {resp}"))?;
 
     // 执行 → 打印 → 无论成败都销毁
-    let result = exec_once(&opts.addr, &id, &cmdv);
-    let _ = http(&opts.addr, "DELETE", &format!("/v1/sandboxes/{id}"), None, "application/json");
+    let result = exec_once(&opts.addr, &id, &cmdv, opts.api_key.as_deref());
+    let _ = http(&opts.addr, "DELETE", &format!("/v1/sandboxes/{id}"), None, "application/json", opts.api_key.as_deref());
 
     let (exit, out, err) = result?;
     print!("{out}");
@@ -273,7 +280,7 @@ fn cmd_run(opts: &Opts, sub: &[String]) -> Result<i32, String> {
 
 /// `ps`：`GET /v1/sandboxes` → 表格或原始 JSON。
 fn cmd_ps(opts: &Opts) -> Result<i32, String> {
-    let (code, resp) = http(&opts.addr, "GET", "/v1/sandboxes", None, "application/json")?;
+    let (code, resp) = http(&opts.addr, "GET", "/v1/sandboxes", None, "application/json", opts.api_key.as_deref())?;
     if code != 200 {
         return Err(format!("列举失败（HTTP {code}）: {resp}"));
     }
@@ -300,7 +307,7 @@ fn cmd_exec(opts: &Opts, sub: &[String]) -> Result<i32, String> {
     if cmdv.is_empty() {
         return Err("缺少要执行的命令（`-- <cmd...>`）".into());
     }
-    let (exit, out, err) = exec_once(&opts.addr, id, &cmdv)?;
+    let (exit, out, err) = exec_once(&opts.addr, id, &cmdv, opts.api_key.as_deref())?;
     print!("{out}");
     eprint!("{err}");
     Ok(exit)
@@ -323,7 +330,7 @@ fn cmd_expose(opts: &Opts, sub: &[String]) -> Result<i32, String> {
         obj.insert("bind".into(), serde_json::Value::String(b));
     }
     let body = serde_json::Value::Object(obj).to_string();
-    let (code, resp) = http(&opts.addr, "POST", &format!("/v1/sandboxes/{id}/expose"), Some(&body), "application/json")?;
+    let (code, resp) = http(&opts.addr, "POST", &format!("/v1/sandboxes/{id}/expose"), Some(&body), "application/json", opts.api_key.as_deref())?;
     if code != 201 {
         return Err(format!("expose 失败（HTTP {code}）: {resp}"));
     }
@@ -339,7 +346,7 @@ fn cmd_expose(opts: &Opts, sub: &[String]) -> Result<i32, String> {
 fn cmd_unexpose(opts: &Opts, sub: &[String]) -> Result<i32, String> {
     let id = sub.first().ok_or("用法: sandlocker unexpose <id> <guest-port>")?;
     let gp: u32 = sub.get(1).ok_or("缺 guest-port")?.parse().map_err(|_| "guest-port 非数字")?;
-    let (code, resp) = http(&opts.addr, "DELETE", &format!("/v1/sandboxes/{id}/expose/{gp}"), None, "application/json")?;
+    let (code, resp) = http(&opts.addr, "DELETE", &format!("/v1/sandboxes/{id}/expose/{gp}"), None, "application/json", opts.api_key.as_deref())?;
     if code != 204 {
         return Err(format!("unexpose 失败（HTTP {code}）: {resp}"));
     }
@@ -349,7 +356,7 @@ fn cmd_unexpose(opts: &Opts, sub: &[String]) -> Result<i32, String> {
 /// `logs <id>`：打印守护读回的实例引导/串口日志。
 fn cmd_logs(opts: &Opts, sub: &[String]) -> Result<i32, String> {
     let id = sub.first().ok_or("用法: sandlocker logs <id>")?;
-    let (code, resp) = http(&opts.addr, "GET", &format!("/v1/sandboxes/{id}/logs"), None, "text/plain")?;
+    let (code, resp) = http(&opts.addr, "GET", &format!("/v1/sandboxes/{id}/logs"), None, "text/plain", opts.api_key.as_deref())?;
     if code != 200 {
         return Err(format!("取日志失败（HTTP {code}）: {resp}"));
     }
@@ -361,7 +368,7 @@ fn cmd_logs(opts: &Opts, sub: &[String]) -> Result<i32, String> {
 fn cmd_snapshot(opts: &Opts, sub: &[String]) -> Result<i32, String> {
     match sub.first().map(|s| s.as_str()) {
         Some("ls") => {
-            let (code, resp) = http(&opts.addr, "GET", "/v1/templates", None, "application/json")?;
+            let (code, resp) = http(&opts.addr, "GET", "/v1/templates", None, "application/json", opts.api_key.as_deref())?;
             if code != 200 {
                 return Err(format!("列快照失败（HTTP {code}）: {resp}"));
             }
@@ -390,10 +397,10 @@ fn cmd_snapshot(opts: &Opts, sub: &[String]) -> Result<i32, String> {
 // ————————————————————— HTTP 客户端 + exec 便捷 —————————————————————
 
 /// exec 一条命令：`POST /v1/sandboxes/{id}/exec {cmd}` → (exit, stdout, stderr)。
-fn exec_once(addr: &str, id: &str, cmdv: &[String]) -> Result<(i32, String, String), String> {
+fn exec_once(addr: &str, id: &str, cmdv: &[String], api_key: Option<&str>) -> Result<(i32, String, String), String> {
     let cmd = cmdv.join(" ");
     let body = serde_json::json!({ "cmd": cmd }).to_string();
-    let (code, resp) = http(addr, "POST", &format!("/v1/sandboxes/{id}/exec"), Some(&body), "application/json")?;
+    let (code, resp) = http(addr, "POST", &format!("/v1/sandboxes/{id}/exec"), Some(&body), "application/json", api_key)?;
     if code != 200 {
         return Err(format!("exec 失败（HTTP {code}）: {resp}"));
     }
@@ -445,6 +452,18 @@ fn build_create_body(
     serde_json::Value::Object(obj).to_string()
 }
 
+/// 构造 HTTP/1.1 请求头（纯逻辑，单测）。带 API Key 时加 `Authorization: Bearer`。
+fn request_head(method: &str, path: &str, body_len: usize, ctype: &str, api_key: Option<&str>) -> String {
+    let auth = match api_key {
+        Some(k) if !k.is_empty() => format!("Authorization: Bearer {k}\r\n"),
+        _ => String::new(),
+    };
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n{auth}\
+         Content-Type: {ctype}\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+    )
+}
+
 /// 手写 HTTP/1.1 请求：返回 (状态码, body 文本)。TcpStream + Content-Length + Connection: close。
 fn http(
     addr: &str,
@@ -452,18 +471,14 @@ fn http(
     path: &str,
     body: Option<&str>,
     ctype: &str,
+    api_key: Option<&str>,
 ) -> Result<(u16, String), String> {
     let mut s = TcpStream::connect(addr)
         .map_err(|e| format!("连守护失败 {addr}: {e}（是否已 `sandlocker up`？）"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
     let body = body.unwrap_or("");
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n\
-         Content-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
+    let req = format!("{}{}", request_head(method, path, body.len(), ctype, api_key), body);
     s.write_all(req.as_bytes()).map_err(|e| format!("写请求失败: {e}"))?;
 
     let mut buf = Vec::with_capacity(1024);
@@ -559,6 +574,23 @@ mod tests {
         assert_eq!(o.addr, "1.2.3.4:9");
         assert!(o.json);
         assert_eq!(rest, sv(&["ps"]));
+    }
+
+    #[test]
+    fn global_api_key_flag_and_env() {
+        let (o, rest) = parse_global(&sv(&["--api-key", "sk-test", "ps"])).unwrap();
+        assert_eq!(o.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(rest, sv(&["ps"]));
+    }
+
+    #[test]
+    fn request_head_includes_bearer_only_when_key_set() {
+        let h = request_head("GET", "/v1/sandboxes", 0, "application/json", Some("sk-1"));
+        assert!(h.contains("Authorization: Bearer sk-1\r\n"));
+        let h2 = request_head("GET", "/v1/sandboxes", 0, "application/json", None);
+        assert!(!h2.contains("Authorization:"));
+        let h3 = request_head("GET", "/v1/sandboxes", 0, "application/json", Some(""));
+        assert!(!h3.contains("Authorization:"));
     }
 
     #[test]

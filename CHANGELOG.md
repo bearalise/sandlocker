@@ -27,6 +27,10 @@ review: `docs/design/M2出口评审.md`.
 ### Added
 
 #### M3 Beta (clustering + multi-tenancy)
+- **CLI API-Key auth** — `sandlocker` now accepts a global `--api-key <key>` (or
+  `SANDLOCKER_API_KEY`) and sends `Authorization: Bearer <key>` on every request, so the CLI works
+  against a daemon started with `--require-auth` (e.g. `start.sh`). Verified against a live
+  authenticated daemon: no key → 401, `--api-key` and env key → 200.
 - **CLI + SDK backend/capability selection (TS 0.5.2 / Python 0.2.2)** — `sandlocker run` now
   accepts `--backend fc|gvisor` and repeatable `--require-cap <name>`; TypeScript
   `CreateOptions.backend` / `requiredCapabilities` and Python
