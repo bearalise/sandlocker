@@ -29,11 +29,24 @@ pub fn set_size(store: &dyn Store, sid: &str, mib: u64, lease: Option<sl_store::
 /// 快照落盘体积（MiB，向上取整）：统计实例目录下 vmstate/mem 及加密后的 .enc 文件。
 /// 无任何快照文件时返回 None（调用方回退估算值）。M3 W10 余项：真实字节计量替代内存估算。
 pub fn dir_snapshot_mib(dir: &std::path::Path) -> Option<u64> {
+    fn tree_bytes(p: &std::path::Path) -> u64 {
+        let Ok(md) = std::fs::metadata(p) else { return 0 };
+        if md.is_file() {
+            return md.len();
+        }
+        let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+        rd.flatten().map(|e| tree_bytes(&e.path())).fold(0u64, |a, b| a.saturating_add(b))
+    }
     let mut bytes = 0u64;
     for name in ["vmstate", "mem", "vmstate.enc", "mem.enc"] {
         if let Ok(md) = std::fs::metadata(dir.join(name)) {
             bytes = bytes.saturating_add(md.len());
         }
+    }
+    // gVisor rootful checkpoint 目录（`<bundle>/checkpoint`，内含 pages 等文件）。
+    let ckpt = dir.join("checkpoint");
+    if ckpt.is_dir() {
+        bytes = bytes.saturating_add(tree_bytes(&ckpt));
     }
     if bytes == 0 {
         None
@@ -191,6 +204,11 @@ mod tests {
         assert_eq!(dir_snapshot_mib(&base), Some(2));
         std::fs::write(base.join("mem.enc"), vec![0u8; 1024]).unwrap();
         assert_eq!(dir_snapshot_mib(&base), Some(2), "加密文件也计入实际占用");
+        // gVisor checkpoint 目录（递归计入）
+        std::fs::create_dir_all(base.join("checkpoint/sub")).unwrap();
+        std::fs::write(base.join("checkpoint/pages"), vec![0u8; 1024 * 1024]).unwrap();
+        std::fs::write(base.join("checkpoint/sub/meta"), vec![0u8; 1024 * 1024]).unwrap();
+        assert_eq!(dir_snapshot_mib(&base), Some(4), "checkpoint 目录递归计入");
         let _ = std::fs::remove_dir_all(&base);
     }
 

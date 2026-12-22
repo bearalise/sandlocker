@@ -208,6 +208,9 @@ struct Config {
     gvisor: bool,
     /// --gvisor-bin <path>：runsc 可执行路径（默认 "runsc"，取 PATH）。
     gvisor_bin: PathBuf,
+    /// --gvisor-rootful：gVisor 后端以 rootful 模式运行（需 root）——runsc checkpoint/restore
+    /// 仅在 rootful 下可用，从而声明 pause_resume；默认 rootless（能力集空）。
+    gvisor_rootful: bool,
     /// --gvisor-reconcile <模板目录>：M2-Q4 gVisor 后端对账（create/exec/fs/destroy + 能力 + 可切换 +
     /// 零残留），随后退出。rootless 无需 root/KVM；runsc 缺失则 skip。
     gvisor_reconcile: Option<PathBuf>,
@@ -2538,6 +2541,7 @@ fn clone_paths(cfg: &Config) -> Config {
         hot_size: 0,
         gvisor: false,
         gvisor_bin: PathBuf::from("runsc"),
+        gvisor_rootful: false,
         gvisor_reconcile: None,
         abi_contract: None,
         q5_reconcile: None,
@@ -4231,6 +4235,7 @@ fn parse_args() -> Config {
         hot_size: 0,
         gvisor: false,
         gvisor_bin: PathBuf::from("runsc"),
+        gvisor_rootful: false,
         gvisor_reconcile: None,
         abi_contract: None,
         q5_reconcile: None,
@@ -4332,6 +4337,7 @@ fn parse_args() -> Config {
             }
             "--gvisor" => cfg.gvisor = true,
             "--gvisor-bin" => cfg.gvisor_bin = PathBuf::from(take()),
+            "--gvisor-rootful" => cfg.gvisor_rootful = true,
             "--gvisor-reconcile" => cfg.gvisor_reconcile = Some(PathBuf::from(take())),
             "--abi-contract" => cfg.abi_contract = Some(PathBuf::from(take())),
             "--q5-reconcile" => cfg.q5_reconcile = Some(PathBuf::from(take())),
@@ -4406,7 +4412,7 @@ fn parse_args() -> Config {
             "run" => {}
             other => {
                 eprintln!("未知参数: {other}");
-                eprintln!("用法: sl-node [run] [--boot api|config-file|jailer] [--kernel P] [--prev-kernel PATH] [--rootfs P] [--fc P] [--jailer P] [--workdir P] [--cmd \"命令\"] [--snap-create DIR] [--snap-load DIR] [--clone-entropy-check DIR] [--dmthin-reconcile] [--nftfw-reconcile] [--net-gate-reconcile] [--net-live-reconcile 模板DIR] [--net-live] [--uplink IFACE] [--dns-reconcile] [--thin] [--oci-pull ref|archive] [--oci-out PATH] [--build sandlocker.toml] [--rebuild-all] [--store DIR] [--orch-reconcile 模板DIR] [--orch-bench 模板DIR] [--pool-bench 模板DIR] [--gvisor-reconcile 模板DIR] [--abi-contract 模板DIR] [--q5-reconcile 模板DIR] [--gw-reconcile 模板DIR] [--pty-reconcile 模板DIR] [--exec-stream-reconcile 模板DIR] [--net-egress-reconcile 模板DIR] [--serve] [--gw-addr host:port] [--addr host:port] [--tick-secs N] [--template-root DIR] [--run-root DIR] [--pool-size N] [--pool-template NAME] [--hot-size N] [--gvisor] [--gvisor-bin PATH] [--no-netns] [--uid N] [--gid N] [--cycles N] [--json] [--hold-secs N]");
+                eprintln!("用法: sl-node [run] [--boot api|config-file|jailer] [--kernel P] [--prev-kernel PATH] [--rootfs P] [--fc P] [--jailer P] [--workdir P] [--cmd \"命令\"] [--snap-create DIR] [--snap-load DIR] [--clone-entropy-check DIR] [--dmthin-reconcile] [--nftfw-reconcile] [--net-gate-reconcile] [--net-live-reconcile 模板DIR] [--net-live] [--uplink IFACE] [--dns-reconcile] [--thin] [--oci-pull ref|archive] [--oci-out PATH] [--build sandlocker.toml] [--rebuild-all] [--store DIR] [--orch-reconcile 模板DIR] [--orch-bench 模板DIR] [--pool-bench 模板DIR] [--gvisor-reconcile 模板DIR] [--abi-contract 模板DIR] [--q5-reconcile 模板DIR] [--gw-reconcile 模板DIR] [--pty-reconcile 模板DIR] [--exec-stream-reconcile 模板DIR] [--net-egress-reconcile 模板DIR] [--serve] [--gw-addr host:port] [--addr host:port] [--tick-secs N] [--template-root DIR] [--run-root DIR] [--pool-size N] [--pool-template NAME] [--hot-size N] [--gvisor] [--gvisor-bin PATH] [--gvisor-rootful] [--no-netns] [--uid N] [--gid N] [--cycles N] [--json] [--hold-secs N]");
                 std::process::exit(2);
             }
         }

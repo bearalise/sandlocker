@@ -16,13 +16,17 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use crate::backend::{BackendCreate, Capabilities, ExecTarget, SandboxBackend};
+use crate::backend::{BackendCreate, Capabilities, Capability, ExecTarget, SandboxBackend, UNSUPPORTED_BY_BACKEND};
 use crate::orch::SandboxSpec;
 use crate::{abspath, hex, host_random};
 
 struct GvInst {
     /// OCI bundle 目录（`run_root/<id>`，内含 rootfs/ + config.json + init.log）。destroy 删它。
     bundle: PathBuf,
+    /// rootful checkpoint/restore 的 paused 标记与快照目录（`<bundle>/checkpoint`）。
+    paused: bool,
+    machine_id: String,
+    checkpoint: PathBuf,
 }
 
 /// gVisor(runsc) 后端。全局 flags 固定 rootless/systrap/no-net；state root 共享（`--root`）。
@@ -33,21 +37,32 @@ pub struct GvisorBackend {
     rootfs_cache: PathBuf,
     /// runsc 全局 flags（含 `--root <state>`），run/exec/kill/delete 共用。
     global_args: Vec<String>,
+    /// rootful 模式（非 `--rootless`）：runsc checkpoint/restore 仅在 rootful 下可用。
+    rootful: bool,
+    /// 快照加密是否开启（当前 gVisor checkpoint 未接入 SLSNAP1，加密开启时不声明 pause_resume）。
+    encrypted: bool,
     live: HashMap<String, GvInst>,
 }
 
 impl GvisorBackend {
-    pub fn new(runsc_bin: PathBuf, run_root: PathBuf) -> Self {
+    pub fn new(runsc_bin: PathBuf, run_root: PathBuf, rootful: bool, encrypted: bool) -> Self {
         let state_root = run_root.join(".gvisor-state");
         let rootfs_cache = run_root.join(".gvisor-rootfs");
-        let global_args = vec![
+        let mut global_args = vec![
             "--root".to_string(),
             state_root.to_string_lossy().into_owned(),
-            "--rootless".to_string(),
-            "--platform=systrap".to_string(),
-            "--network=none".to_string(),
         ];
-        Self { runsc_bin, run_root, rootfs_cache, global_args, live: HashMap::new() }
+        if rootful {
+            // 测试/无 cgroup 委派环境的逃生口：仅在显式 env 下跳过 cgroup 配置。
+            if std::env::var_os("SL_GVISOR_IGNORE_CGROUPS").is_some() {
+                global_args.push("--ignore-cgroups".to_string());
+            }
+        } else {
+            global_args.push("--rootless".to_string());
+        }
+        global_args.push("--platform=systrap".to_string());
+        global_args.push("--network=none".to_string());
+        Self { runsc_bin, run_root, rootfs_cache, global_args, rootful, encrypted, live: HashMap::new() }
     }
 
     /// runsc 是否可用（`runsc --version` 成功）。供 Orch 决定是否注册本后端。
@@ -139,8 +154,14 @@ impl SandboxBackend for GvisorBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        // 短任务路径：显式不承诺 prebake/pause/fork/gpu/pv（ADR-14「能力对等而非功能对等」）。
-        Capabilities::empty()
+        // M3 后续：rootful gVisor 支持 checkpoint/restore → 声明 pause_resume；
+        // rootless 的 `runsc restore` 不受支持，能力集保持空；快照加密尚未接入 gVisor checkpoint，
+        // 开启 --snap-kms-key 时也不声明（避免产出未加密的暂停快照）。
+        if self.rootful && !self.encrypted {
+            Capabilities::with(&[Capability::PauseResume])
+        } else {
+            Capabilities::empty()
+        }
     }
 
     fn create(&mut self, template: &Path, _spec: &SandboxSpec) -> Result<BackendCreate, String> {
@@ -189,7 +210,11 @@ impl SandboxBackend for GvisorBackend {
         host_random(&mut mid);
         let machine_id = hex(&mid);
 
-        self.live.insert(id.clone(), GvInst { bundle });
+        let checkpoint = bundle.join("checkpoint");
+        self.live.insert(
+            id.clone(),
+            GvInst { bundle, paused: false, machine_id: machine_id.clone(), checkpoint },
+        );
         Ok(BackendCreate {
             id,
             machine_id,
@@ -213,11 +238,111 @@ impl SandboxBackend for GvisorBackend {
     }
 
     fn exec_target(&self, id: &str) -> Option<ExecTarget> {
-        self.live.get(id).map(|_| ExecTarget::Runsc {
+        let inst = self.live.get(id)?;
+        if inst.paused {
+            return None;
+        }
+        Some(ExecTarget::Runsc {
             bin: self.runsc_bin.clone(),
             global_args: self.global_args.clone(),
             id: id.to_string(),
         })
+    }
+
+    /// pause（rootful）：`runsc checkpoint` 落盘 → 删除已停止的容器状态；resume 时 restore。
+    fn pause(&mut self, id: &str) -> Result<(), String> {
+        if !self.rootful || self.encrypted {
+            return Err(format!("{UNSUPPORTED_BY_BACKEND}: gVisor 当前模式无 pause_resume"));
+        }
+        let inst = self.live.get(id).ok_or_else(|| format!("未知沙箱 {id}"))?;
+        if inst.paused {
+            return Ok(());
+        }
+        let bundle = inst.bundle.clone();
+        let checkpoint = inst.checkpoint.clone();
+        let _ = std::fs::remove_dir_all(&checkpoint);
+        let out = Command::new(&self.runsc_bin)
+            .args(&self.global_args)
+            .arg("checkpoint")
+            .arg("--image-path")
+            .arg(&checkpoint)
+            .arg(id)
+            .output()
+            .map_err(|e| format!("runsc checkpoint 启动失败: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "runsc checkpoint 失败（rc={:?}）: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        // checkpoint 后容器处于 stopped；restore 前须删除该容器状态，否则报 "cannot restore in state stopped"。
+        let del = Command::new(&self.runsc_bin)
+            .args(&self.global_args)
+            .arg("delete")
+            .arg("--force")
+            .arg(id)
+            .output()
+            .map_err(|e| format!("runsc delete 启动失败: {e}"))?;
+        if !del.status.success() {
+            return Err(format!(
+                "runsc delete（checkpoint 后）失败（rc={:?}）: {}",
+                del.status.code(),
+                String::from_utf8_lossy(&del.stderr).trim()
+            ));
+        }
+        let _ = bundle;
+        if let Some(i) = self.live.get_mut(id) {
+            i.paused = true;
+        }
+        Ok(())
+    }
+
+    /// resume（rootful）：`runsc restore` 从 checkpoint 目录拉起，换发新 machine_id token。
+    fn resume(&mut self, id: &str) -> Result<String, String> {
+        if !self.rootful || self.encrypted {
+            return Err(format!("{UNSUPPORTED_BY_BACKEND}: gVisor 当前模式无 pause_resume"));
+        }
+        let (bundle, checkpoint, paused) = {
+            let i = self.live.get(id).ok_or_else(|| format!("未知沙箱 {id}"))?;
+            (i.bundle.clone(), i.checkpoint.clone(), i.paused)
+        };
+        if !paused {
+            return Err(format!("resume: 沙箱 {id} 未暂停"));
+        }
+        let log = std::fs::File::create(bundle.join("restore.log"))
+            .map_err(|e| format!("建 gVisor restore.log 失败: {e}"))?;
+        let status = Command::new(&self.runsc_bin)
+            .args(&self.global_args)
+            .arg("restore")
+            .arg("--image-path")
+            .arg(&checkpoint)
+            .arg("--bundle")
+            .arg(&bundle)
+            .arg("--detach")
+            .arg(id)
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log)
+            .status()
+            .map_err(|e| format!("runsc restore 启动失败: {e}"))?;
+        if !status.success() {
+            let tail = std::fs::read_to_string(bundle.join("restore.log")).unwrap_or_default();
+            return Err(format!(
+                "runsc restore 失败（rc={:?}）: {}",
+                status.code(),
+                tail.lines().last().unwrap_or("")
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&checkpoint);
+        let mut mid = [0u8; 16];
+        host_random(&mut mid);
+        let machine_id = hex(&mid);
+        if let Some(i) = self.live.get_mut(id) {
+            i.paused = false;
+            i.machine_id = machine_id.clone();
+        }
+        Ok(machine_id)
     }
 
     fn instance_dir(&self, id: &str) -> Option<PathBuf> {

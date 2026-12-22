@@ -147,7 +147,12 @@ impl<'a> Orch<'a> {
         let mut backends: Vec<Box<dyn SandboxBackend + Send + 'a>> =
             vec![Box::new(FcBackend::new(cfg, run_root.to_path_buf(), store.clone()))];
         if cfg.gvisor && GvisorBackend::probe(&cfg.gvisor_bin) {
-            backends.push(Box::new(GvisorBackend::new(cfg.gvisor_bin.clone(), run_root.to_path_buf())));
+            backends.push(Box::new(GvisorBackend::new(
+                cfg.gvisor_bin.clone(),
+                run_root.to_path_buf(),
+                cfg.gvisor_rootful,
+                cfg.snap_kms_key.is_some(),
+            )));
         }
         // M3 W9（ADR-15）：给了 `--snap-kms-key` 才启用快照加密。**显式开关**，不静默生效——
         // 加密改变快照落盘格式，既有明文快照与它不兼容，得由部署方决定何时切。
@@ -877,7 +882,12 @@ fn gvisor_runnable(cfg: &Config, template: &Path) -> Result<bool, String> {
     let probe_root = cfg.workdir.join("gvisor-probe");
     let _ = std::fs::remove_dir_all(&probe_root);
     std::fs::create_dir_all(&probe_root).map_err(|e| format!("建 gVisor probe 目录失败: {e}"))?;
-    let mut be = GvisorBackend::new(cfg.gvisor_bin.clone(), probe_root.clone());
+    let mut be = GvisorBackend::new(
+        cfg.gvisor_bin.clone(),
+        probe_root.clone(),
+        cfg.gvisor_rootful,
+        cfg.snap_kms_key.is_some(),
+    );
     let verdict = match be.create(template, &SandboxSpec::default()) {
         Ok(bc) => {
             be.destroy(&bc.id);
@@ -919,8 +929,12 @@ pub fn gvisor_reconcile(cfg: &Config, template: &Path) -> Result<(), String> {
     ensure(has_gvisor, "① gVisor 后端未注册（runsc 探活失败？）")?;
     let gv = orch.backends_info().into_iter().find(|b| b.id == "gvisor").unwrap();
     ensure(!gv.capabilities.contains(&"prebake_snapshot"), "① gVisor 不应有 prebake_snapshot")?;
-    ensure(!gv.capabilities.contains(&"pause_resume"), "① gVisor 不应有 pause_resume")?;
-    log(&format!("① gVisor 注册；能力集={:?}（显式无 prebake/pause）✓", gv.capabilities));
+    ensure(!gv.capabilities.contains(&"snapshot_fork"), "① gVisor 不应有 snapshot_fork（克隆熵未解决）")?;
+    let gv_has_pause = gv.capabilities.contains(&"pause_resume");
+    log(&format!(
+        "① gVisor 注册；能力集={:?}（rootful={}，pause_resume={}，仍无 prebake/fork）✓",
+        gv.capabilities, cfg.gvisor_rootful, gv_has_pause
+    ));
 
     // ② create on gvisor（显式选后端）→ running
     let spec = SandboxSpec {
@@ -951,18 +965,37 @@ pub fn gvisor_reconcile(cfg: &Config, template: &Path) -> Result<(), String> {
     ensure(c2 == 0 && out2.trim() == "hello-fs", "④ 读回文件不一致")?;
     log("④ fs 写读回环一致 ✓");
 
-    // ⑤ 能力门控：gVisor + required_capabilities=[pause_resume] → 创建期 UNSUPPORTED_BY_BACKEND
-    let bad = SandboxSpec {
-        backend: Some("gvisor".to_string()),
-        required_capabilities: Capabilities::with(&[crate::backend::Capability::PauseResume]),
-        ..Default::default()
-    };
-    match orch.create(&bad) {
-        Err(e) if e.starts_with(UNSUPPORTED_BY_BACKEND) => {
-            log("⑤ required=[pause_resume] on gVisor → UNSUPPORTED_BY_BACKEND（创建期拒）✓")
+    // ⑤ 能力：rootful 时 pause_resume 可用（required 创建成功 + 真 pause/resume）；
+    //    rootless/加密时不声明 → required=[pause_resume] 创建期 UNSUPPORTED_BY_BACKEND。
+    if gv_has_pause {
+        let req = SandboxSpec {
+            backend: Some("gvisor".to_string()),
+            required_capabilities: Capabilities::with(&[crate::backend::Capability::PauseResume]),
+            idle_secs: 3600,
+            ttl_secs: 3600,
+            ..Default::default()
+        };
+        let g = orch.create(&req)?;
+        orch.pause(&g.id)?;
+        ensure(orch.exec_target(&g.id).is_none(), "⑤ gVisor paused 后仍可 exec")?;
+        let mid2 = orch.resume(&g.id)?;
+        ensure(orch.exec_target(&g.id).is_some(), "⑤ gVisor resume 后不可 exec")?;
+        ensure(mid2 != g.machine_id, "⑤ gVisor resume 未换发新 machine_id")?;
+        orch.destroy(&g.id)?;
+        log("⑤ gVisor pause_resume：required 创建成功 + pause/resume + 新 machine_id ✓");
+    } else {
+        let bad = SandboxSpec {
+            backend: Some("gvisor".to_string()),
+            required_capabilities: Capabilities::with(&[crate::backend::Capability::PauseResume]),
+            ..Default::default()
+        };
+        match orch.create(&bad) {
+            Err(e) if e.starts_with(UNSUPPORTED_BY_BACKEND) => {
+                log("⑤ required=[pause_resume] on gVisor(rootless/加密) → UNSUPPORTED_BY_BACKEND（创建期拒）✓")
+            }
+            Err(e) => return Err(format!("⑤ 期望 UNSUPPORTED_BY_BACKEND，实得: {e}")),
+            Ok(_) => return Err("⑤ 能力不满足却创建成功（运行期静默降级！）".into()),
         }
-        Err(e) => return Err(format!("⑤ 期望 UNSUPPORTED_BY_BACKEND，实得: {e}")),
-        Ok(_) => return Err("⑤ 能力不满足却创建成功（运行期静默降级！）".into()),
     }
 
     // ⑥ 并发隔离：第二个 gVisor 实例 machine-id 互异（独立沙箱+私有 rootfs）
@@ -982,9 +1015,14 @@ pub fn gvisor_reconcile(cfg: &Config, template: &Path) -> Result<(), String> {
     log("⑦ destroy：进程/bundle/元数据零残留 ✓");
 
     if cfg.json {
-        println!(r#"{{"metric":"gvisor_reconcile","cases":7,"backend":"gvisor","switchable":true,"pass":true}}"#);
+        println!(
+            r#"{{"metric":"gvisor_reconcile","cases":7,"backend":"gvisor","switchable":true,"pause_resume":{gv_has_pause},"pass":true}}"#
+        );
     } else {
-        println!("[gvisor] M2-Q4 对账 PASS：gVisor create/exec/fs/destroy 走 ABI + 能力显式无 prebake/pause + 与 fc 可切换 + 零残留");
+        println!(
+            "[gvisor] M2-Q4 对账 PASS：gVisor create/exec/fs/destroy 走 ABI + 能力集={:?} + 与 fc 可切换 + 零残留",
+            gv.capabilities
+        );
     }
     Ok(())
 }
@@ -1293,19 +1331,36 @@ pub fn q5_reconcile(cfg: &Config, template: &Path) -> Result<(), String> {
     ensure(orch.store.list("sandbox/").map_err(|e| e.to_string())?.is_empty(), "⑥ 收尾 store sandbox/ 非空")?;
     log("⑥ destroy A/B/C：进程/目录/元数据零残留 ✓");
 
-    // ⑦ 能力门控：gVisor pause → UNSUPPORTED_BY_BACKEND（runsc 注册时）
+    // ⑦ gVisor 能力门控/验证：rootful 声明 pause_resume → 真 pause/resume；否则 pause 必须被拒。
     let has_gvisor = orch.backends_info().iter().any(|x| x.id == "gvisor");
     if has_gvisor {
+        let gv_pause = orch
+            .backends_info()
+            .into_iter()
+            .find(|x| x.id == "gvisor")
+            .map(|b| b.capabilities.contains(&"pause_resume"))
+            .unwrap_or(false);
         let g = orch.create(&SandboxSpec { backend: Some("gvisor".into()), ..spec.clone() })?;
-        match orch.pause(&g.id) {
-            Err(e) if e.starts_with(UNSUPPORTED_BY_BACKEND) => log("⑦ gVisor pause → UNSUPPORTED_BY_BACKEND ✓"),
-            Err(e) => {
-                orch.destroy(&g.id)?;
-                return Err(format!("⑦ 期望 UNSUPPORTED_BY_BACKEND，实得: {e}"));
-            }
-            Ok(_) => {
-                orch.destroy(&g.id)?;
-                return Err("⑦ gVisor 无 pause_resume 却 pause 成功（静默降级）".into());
+        if gv_pause {
+            orch.pause(&g.id)?;
+            ensure(orch.exec_target(&g.id).is_none(), "⑦ gVisor paused 后仍可 exec")?;
+            let mid2 = orch.resume(&g.id)?;
+            ensure(mid2 != g.machine_id, "⑦ gVisor resume 未换发新 machine_id")?;
+            ensure(orch.exec_target(&g.id).is_some(), "⑦ gVisor resume 后不可 exec")?;
+            log("⑦ gVisor(rootful) pause/resume 可用 + 新 machine_id ✓");
+        } else {
+            match orch.pause(&g.id) {
+                Err(e) if e.starts_with(UNSUPPORTED_BY_BACKEND) => {
+                    log("⑦ gVisor(rootless/加密) pause → UNSUPPORTED_BY_BACKEND ✓")
+                }
+                Err(e) => {
+                    orch.destroy(&g.id)?;
+                    return Err(format!("⑦ 期望 UNSUPPORTED_BY_BACKEND，实得: {e}"));
+                }
+                Ok(_) => {
+                    orch.destroy(&g.id)?;
+                    return Err("⑦ gVisor 无 pause_resume 却 pause 成功（静默降级）".into());
+                }
             }
         }
         orch.destroy(&g.id)?;

@@ -37,6 +37,15 @@ review: `docs/design/M2出口评审.md`.
   combined with `--snap-kms-key` now asserts on a real VM that pause writes `vmstate.enc`/`mem.enc`
   and removes the plaintext files, and that resume consumes/cleans the encrypted snapshot; the CI
   `pause-resume` job runs both the plaintext and encrypted passes.
+- **gVisor `pause_resume` (rootful checkpoint/restore)** — the gVisor backend can now declare
+  `pause_resume` when running **rootful** (`--gvisor-rootful`): `pause` runs `runsc checkpoint`
+  into `<bundle>/checkpoint` and deletes the stopped container state; `resume` runs
+  `runsc restore --detach` and mints a fresh machine-id token. Rootless mode keeps an empty
+  capability set because `runsc restore` rejects rootless mode. `snapshot_fork` and
+  `prebake_snapshot` remain unclaimed (clone-entropy and prebake semantics not implemented);
+  when `--snap-kms-key` is enabled the capability is not declared because gVisor checkpoints are
+  not yet sealed under SLSNAP1. Storage metering counts the checkpoint directory recursively.
+  `--gvisor-reconcile`/`--q5-reconcile` and the backend compatibility matrix now handle both modes.
 - **Domain allowlist + DNS audit (ADR-20, M3-Q8, W11)** — `POST /v1/sandboxes` now accepts an
   optional `allow_domains: string[]` (valid only with `network: "egress"`). When given, the egress
   sandbox switches from open egress to **default-deny + domain allowlist**: all UDP/TCP 53 queries

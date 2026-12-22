@@ -288,6 +288,14 @@ jobs:
           echo "$out" | grep -q '"metric":"gvisor_reconcile"' || { echo "::error::缺 gvisor_reconcile 指标"; exit 1; }
           echo "$out" | grep -q '"pass":true' || { echo "::error::M2-Q4 gVisor 对账未 pass"; exit 1; }
           echo "M2-Q4 PASS：gVisor create/exec/fs/destroy 走 ABI + 能力显式无 prebake/pause + 与 fc 可切换 + 零残留"
+      - name: M3 gVisor rootful pause_resume 对账（--gvisor-rootful，root 直呼）
+        run: |
+          out=$(sudo env PATH="$PATH" ./target/release/sl-node --gvisor-reconcile build/rootfs --gvisor-rootful --json)
+          echo "$out"
+          echo "$out" | grep -q '"skipped":true' && { echo "::warning::rootful gVisor skipped: $out"; exit 0; }
+          echo "$out" | grep -q '"pause_resume":true' || { echo "::error::rootful gVisor 未声明 pause_resume"; exit 1; }
+          echo "$out" | grep -q '"pass":true' || { echo "::error::rootful gVisor pause_resume 对账未 pass"; exit 1; }
+          echo "M3 gVisor PASS：rootful checkpoint/restore pause_resume + 零残留"
 
   # 硬出口②（M2 W8）：ABI 契约测试套件——同一组场景对 **fc(需KVM) + gvisor(runsc)** 逐后端跑，
   #   能力差异显式建模（不齐即 UNSUPPORTED_BY_BACKEND，非失败），产出兼容矩阵。两后端齐全全过 +
