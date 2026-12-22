@@ -148,6 +148,8 @@ struct Config {
     /// --build <sandlocker.toml>：模板构建引擎（ADR-19，W6）——解析 DSL→build-as-sandbox 跑 RUN→
     /// 预烘焙快照+内容寻址+签名入库，随后退出。W8 的 `sandlocker build` 包装它。
     build: Option<PathBuf>,
+    /// --rebuild-all：ADR-16 模板全量重建（从已注册 manifest 的 source_toml/source_dir 逐个重跑 build）。
+    rebuild_all: bool,
     /// --store <dir>：模板入库的 sl-store 目录（默认 build/templates），W6 构建产物注册用。
     store: Option<PathBuf>,
     /// --orch-reconcile <模板目录>：W7 生命周期 Q9 对账（create/keepalive/idle 回收/TTL 硬顶/
@@ -817,6 +819,18 @@ pub fn cli_main() {
             }
             Err(e) => {
                 eprintln!("[sl-node] W3 thin FAIL: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    // --rebuild-all：ADR-16 模板全量重建（读已注册 manifest 的源 TOML/上下文目录逐个重跑 build）。
+    if cfg.rebuild_all {
+        match build::rebuild_all(&cfg) {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("[sl-node] 模板全量重建 FAIL: {e}");
                 std::process::exit(1);
             }
         }
@@ -2502,6 +2516,7 @@ fn clone_paths(cfg: &Config) -> Config {
         nftfw_reconcile: false,
         thin: false,
         build: None,
+        rebuild_all: false,
         store: None,
         orch_reconcile: None,
         orch_bench: None,
@@ -4194,6 +4209,7 @@ fn parse_args() -> Config {
         nftfw_reconcile: false,
         thin: false,
         build: None,
+        rebuild_all: false,
         store: None,
         orch_reconcile: None,
         orch_bench: None,
@@ -4302,6 +4318,7 @@ fn parse_args() -> Config {
             "--oci-pull" => cfg.oci_pull = Some(take()),
             "--oci-out" => cfg.oci_out = Some(PathBuf::from(take())),
             "--build" => cfg.build = Some(PathBuf::from(take())),
+            "--rebuild-all" => cfg.rebuild_all = true,
             "--store" => cfg.store = Some(PathBuf::from(take())),
             "--orch-reconcile" => cfg.orch_reconcile = Some(PathBuf::from(take())),
             "--orch-bench" => cfg.orch_bench = Some(PathBuf::from(take())),
@@ -4389,7 +4406,7 @@ fn parse_args() -> Config {
             "run" => {}
             other => {
                 eprintln!("未知参数: {other}");
-                eprintln!("用法: sl-node [run] [--boot api|config-file|jailer] [--kernel P] [--prev-kernel PATH] [--rootfs P] [--fc P] [--jailer P] [--workdir P] [--cmd \"命令\"] [--snap-create DIR] [--snap-load DIR] [--clone-entropy-check DIR] [--dmthin-reconcile] [--nftfw-reconcile] [--net-gate-reconcile] [--net-live-reconcile 模板DIR] [--net-live] [--uplink IFACE] [--dns-reconcile] [--thin] [--oci-pull ref|archive] [--oci-out PATH] [--build sandlocker.toml] [--store DIR] [--orch-reconcile 模板DIR] [--orch-bench 模板DIR] [--pool-bench 模板DIR] [--gvisor-reconcile 模板DIR] [--abi-contract 模板DIR] [--q5-reconcile 模板DIR] [--gw-reconcile 模板DIR] [--pty-reconcile 模板DIR] [--exec-stream-reconcile 模板DIR] [--net-egress-reconcile 模板DIR] [--serve] [--gw-addr host:port] [--addr host:port] [--tick-secs N] [--template-root DIR] [--run-root DIR] [--pool-size N] [--pool-template NAME] [--hot-size N] [--gvisor] [--gvisor-bin PATH] [--no-netns] [--uid N] [--gid N] [--cycles N] [--json] [--hold-secs N]");
+                eprintln!("用法: sl-node [run] [--boot api|config-file|jailer] [--kernel P] [--prev-kernel PATH] [--rootfs P] [--fc P] [--jailer P] [--workdir P] [--cmd \"命令\"] [--snap-create DIR] [--snap-load DIR] [--clone-entropy-check DIR] [--dmthin-reconcile] [--nftfw-reconcile] [--net-gate-reconcile] [--net-live-reconcile 模板DIR] [--net-live] [--uplink IFACE] [--dns-reconcile] [--thin] [--oci-pull ref|archive] [--oci-out PATH] [--build sandlocker.toml] [--rebuild-all] [--store DIR] [--orch-reconcile 模板DIR] [--orch-bench 模板DIR] [--pool-bench 模板DIR] [--gvisor-reconcile 模板DIR] [--abi-contract 模板DIR] [--q5-reconcile 模板DIR] [--gw-reconcile 模板DIR] [--pty-reconcile 模板DIR] [--exec-stream-reconcile 模板DIR] [--net-egress-reconcile 模板DIR] [--serve] [--gw-addr host:port] [--addr host:port] [--tick-secs N] [--template-root DIR] [--run-root DIR] [--pool-size N] [--pool-template NAME] [--hot-size N] [--gvisor] [--gvisor-bin PATH] [--no-netns] [--uid N] [--gid N] [--cycles N] [--json] [--hold-secs N]");
                 std::process::exit(2);
             }
         }

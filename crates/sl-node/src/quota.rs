@@ -26,6 +26,22 @@ pub fn set_size(store: &dyn Store, sid: &str, mib: u64, lease: Option<sl_store::
     Ok(())
 }
 
+/// 快照落盘体积（MiB，向上取整）：统计实例目录下 vmstate/mem 及加密后的 .enc 文件。
+/// 无任何快照文件时返回 None（调用方回退估算值）。M3 W10 余项：真实字节计量替代内存估算。
+pub fn dir_snapshot_mib(dir: &std::path::Path) -> Option<u64> {
+    let mut bytes = 0u64;
+    for name in ["vmstate", "mem", "vmstate.enc", "mem.enc"] {
+        if let Ok(md) = std::fs::metadata(dir.join(name)) {
+            bytes = bytes.saturating_add(md.len());
+        }
+    }
+    if bytes == 0 {
+        None
+    } else {
+        Some(bytes.saturating_add(1024 * 1024 - 1) / (1024 * 1024))
+    }
+}
+
 fn quota_key(project: &str) -> String {
     format!("quota/{project}")
 }
@@ -161,6 +177,21 @@ mod tests {
         // projA 满，但 projB 无配额 → 不受影响。
         assert!(check(&s, "projA", 1, 0, 0).is_err());
         assert!(check(&s, "projB", 1, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn dir_snapshot_mib_measures_real_files() {
+        let base = std::env::temp_dir().join(format!("sl-quota-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(dir_snapshot_mib(&base), None, "空目录无快照");
+        std::fs::write(base.join("vmstate"), vec![0u8; 1024]).unwrap();
+        std::fs::write(base.join("mem"), vec![0u8; 1024 * 1024 + 1]).unwrap();
+        // 1 KiB + (1 MiB + 1 B) → 向上取整 2 MiB
+        assert_eq!(dir_snapshot_mib(&base), Some(2));
+        std::fs::write(base.join("mem.enc"), vec![0u8; 1024]).unwrap();
+        assert_eq!(dir_snapshot_mib(&base), Some(2), "加密文件也计入实际占用");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

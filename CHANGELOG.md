@@ -58,6 +58,14 @@ review: `docs/design/M2出口评审.md`.
   fail-closed for both `whitelist` and `allow-all`; `deny` stays rootless/offline. Manifest already
   records the whitelist and the entry format is validated at parse time. Known limit: build-time DNS
   queries are not written to the runtime audit store.
+- **`--rebuild-all` + byte-accurate snapshot storage metering (M3 W10 remainder)** — template
+  manifests now record the source TOML text and its build-context directory. `sl-node --rebuild-all`
+  (and `sandlocker build --rebuild-all [--json]`) reads every registered template's latest manifest
+  and re-runs the build from that source; legacy manifests without source fields are skipped with a
+  warning (not treated as failures), and failures are reported in a `template_rebuild_all` metric.
+  Snapshot storage accounting now measures the actual on-disk `vmstate`/`mem` (or `.enc`) bytes on
+  pause, rounded up to MiB, instead of estimating from VM memory; the pre-pause quota check still
+  uses the memory estimate because the snapshot does not exist yet.
 - **Compatibility-aware placement + N-1 kernel retention (M3 W10 remainder)** — node heartbeat now
   publishes the current guest-kernel fingerprint, the Firecracker version, and the retained N-1
   kernel fingerprints (`node/<id>`). The scheduler filters candidates against the template's ADR-16

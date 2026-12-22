@@ -70,6 +70,7 @@ fn usage() {
          \n命令:\n\
          \x20 up [--addr H:P] [--db F] [--template-root D] [--run-root D]  起本地守护（前台，Ctrl-C 退出）\n\
          \x20 build <file.sandlocker.toml> [--json]                        构建模板（预烘焙快照入库）\n\
+         \x20 build --rebuild-all [--json]                                从已注册 manifest 的源 TOML 重建全部模板（ADR-16）\n\
          \x20 run <template> [--ttl N] [--idle N] -- <cmd...>              建沙箱→执行→打印→销毁（跑完即焚）\n\
          \x20 ps [--json]                                                  列运行中沙箱\n\
          \x20 exec <id> -- <cmd...>                                        在沙箱内执行命令\n\
@@ -185,10 +186,16 @@ fn cmd_up(opts: &Opts, sub: &[String]) -> Result<i32, String> {
 
 /// `build`：转发 `sl-node --build <file> [--json]`（单发直跑，非走守护）。
 fn cmd_build(sub: &[String]) -> Result<i32, String> {
-    let file = sub.first().ok_or("用法: sandlocker build <file.sandlocker.toml> [--json]")?;
     let sl_node = locate_sl_node()?;
     let mut cmd = Command::new(&sl_node);
-    cmd.arg("--build").arg(file);
+    if sub.iter().any(|a| a == "--rebuild-all") {
+        cmd.arg("--rebuild-all");
+    } else {
+        let file = sub
+            .first()
+            .ok_or("用法: sandlocker build <file.sandlocker.toml> [--json] | sandlocker build --rebuild-all [--json]")?;
+        cmd.arg("--build").arg(file);
+    }
     if sub.iter().any(|a| a == "--json") {
         cmd.arg("--json");
     }

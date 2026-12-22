@@ -341,9 +341,15 @@ impl<'a> Orch<'a> {
         let lease = self.lease_of(id);
         let _ = self.store.put(&state_key(id), b"paused", lease);
         // M3 W10（ADR-16）：记保留期（默认 7 天过期 GC）+ 存储占用（配额累计）。
+        // M3 W10 余项：存储量按 pause 实际落盘字节计量（vmstate/mem 或 .enc），无文件时回退内存估算。
+        let actual_mib = self
+            .backends[idx]
+            .instance_dir(id)
+            .and_then(|d| crate::quota::dir_snapshot_mib(&d))
+            .unwrap_or(size_mib);
         let deadline = now_unix() + crate::retention::DEFAULT_RETENTION_SECS;
         let _ = crate::retention::set_retention(self.store.as_ref(), id, deadline, lease);
-        let _ = crate::quota::set_size(self.store.as_ref(), id, size_mib, lease);
+        let _ = crate::quota::set_size(self.store.as_ref(), id, actual_mib, lease);
         Ok(())
     }
 

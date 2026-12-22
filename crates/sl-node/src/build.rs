@@ -146,6 +146,11 @@ struct Manifest {
     /// 签名公钥（hex，ed25519），供离线验签。
     pubkey_hex: String,
     created_at: u64,
+    /// M3 W10 余项：源模板 TOML 全文 + 构建上下文目录（`--rebuild-all` 用；旧产物无此字段）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_toml: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_dir: Option<String>,
 }
 
 // ── 入口 ────────────────────────────────────────────────────────────────
@@ -361,6 +366,8 @@ pub fn build(cfg: &Config, toml_path: &Path) -> Result<(), String> {
             .filter(|c| !c.is_empty()),
         pubkey_hex,
         created_at: now_unix(),
+        source_toml: Some(text.clone()),
+        source_dir: Some(abspath(&ctx_dir)?.to_string_lossy().to_string()),
     };
     // 签名对象 = 写盘的 manifest 精确字节（sig 与文件字节一一对应）
     let manifest_bytes =
@@ -576,6 +583,87 @@ fn configure_guest_dns(stream: &mut UnixStream, dns_server: Option<&str>) -> Res
     let (rc, _o, e) = exec(stream, &resolv)?;
     if rc != 0 {
         return Err(format!("guest 写 resolv.conf 失败（rc={rc}）: {}", e.trim()));
+    }
+    Ok(())
+}
+
+/// `--rebuild-all`（ADR-16）：从已注册模板的 manifest 读回源 TOML/上下文目录，逐个重跑 build。
+/// 旧版 manifest 无 `source_toml`/`source_dir` → 跳过并告警（无法自动重建，不阻断其它模板）。
+pub fn rebuild_all(cfg: &Config) -> Result<(), String> {
+    let templates_root = PathBuf::from("build/templates");
+    let db_path = cfg.store.clone().unwrap_or_else(|| templates_root.join("sl.db"));
+    let db_str = db_path.to_str().ok_or("store 路径非 UTF-8")?;
+    let store = SqliteStore::open(db_str).map_err(|e| format!("打开 store 失败: {e}"))?;
+    let kvs = store.list("template/").map_err(|e| e.to_string())?;
+    let mut latest: Vec<(String, String)> = Vec::new();
+    for kv in &kvs {
+        if let Some(rest) = kv.key.strip_prefix("template/") {
+            if let Some(name) = rest.strip_suffix("/latest") {
+                let ver = String::from_utf8_lossy(&kv.value).trim().to_string();
+                if !name.is_empty() && !ver.is_empty() {
+                    latest.push((name.to_string(), ver));
+                }
+            }
+        }
+    }
+    latest.sort();
+    latest.dedup();
+    let mut rebuilt = 0usize;
+    let mut skipped = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for (name, ver) in &latest {
+        let mkey = format!("template/{name}/{ver}");
+        let kv = match store.get(&mkey).map_err(|e| e.to_string())? {
+            Some(kv) => kv,
+            None => {
+                eprintln!("[build] rebuild-all 跳过 {name}@{ver}: 缺 manifest");
+                skipped += 1;
+                continue;
+            }
+        };
+        let v: serde_json::Value = serde_json::from_slice(&kv.value)
+            .map_err(|e| format!("解析 {mkey} manifest 失败: {e}"))?;
+        let (Some(src), Some(dir)) = (
+            v.get("source_toml").and_then(|x| x.as_str()),
+            v.get("source_dir").and_then(|x| x.as_str()),
+        ) else {
+            eprintln!(
+                "[build] rebuild-all 跳过 {name}@{ver}: manifest 无 source_toml/source_dir（旧版构建产物，无法自动重建）"
+            );
+            skipped += 1;
+            continue;
+        };
+        let dir_p = PathBuf::from(dir);
+        if !dir_p.is_dir() {
+            failed.push(format!("{name}: source_dir 不存在 {}", dir_p.display()));
+            continue;
+        }
+        let tmp = dir_p.join(format!(".sl-rebuild-{name}.sandlocker.toml"));
+        if let Err(e) = std::fs::write(&tmp, src) {
+            failed.push(format!("{name}: 写临时 toml 失败 {e}"));
+            continue;
+        }
+        let res = build(cfg, &tmp);
+        let _ = std::fs::remove_file(&tmp);
+        match res {
+            Ok(()) => rebuilt += 1,
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+    if cfg.json {
+        let pass = failed.is_empty();
+        println!(
+            r#"{{"metric":"template_rebuild_all","rebuilt":{rebuilt},"skipped":{skipped},"failed":{},"pass":{pass}}}"#,
+            failed.len()
+        );
+    } else {
+        println!(
+            "[build] rebuild-all：重建 {rebuilt} 个，跳过 {skipped} 个（无源），失败 {}",
+            failed.len()
+        );
+    }
+    if !failed.is_empty() {
+        return Err(format!("rebuild-all 失败 {} 个：{}", failed.len(), failed.join("; ")));
     }
     Ok(())
 }
