@@ -1295,6 +1295,26 @@ fn create_sandbox(
         Some("egress") => NetworkMode::Egress,
         Some(other) => return Err(format!("network 取值 none|egress，得到 {other:?}")),
     };
+    // M3 W11（ADR-20 / FR-3.2b）：可选 allow_domains 字符串数组；仅 network=egress 合法。
+    let allow_domains: Vec<String> = match v.get("allow_domains") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for x in a {
+                let s = x.as_str().ok_or("allow_domains 元素须为字符串")?;
+                let s = s.trim();
+                if s.is_empty() {
+                    return Err("allow_domains 元素不得为空".into());
+                }
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => return Err("allow_domains 须为字符串数组".into()),
+    };
+    if !allow_domains.is_empty() && network != NetworkMode::Egress {
+        return Err("allow_domains 仅在 network=egress 时合法".into());
+    }
     let spec = SandboxSpec {
         vcpus: cpu,
         mem_mib: mem,
@@ -1304,6 +1324,7 @@ fn create_sandbox(
         required_capabilities,
         backend,
         network,
+        allow_domains,
     };
 
     // 真正建 VM 的这一段：`node.create` span，其下再按 CreateOutcome 的分段铺开

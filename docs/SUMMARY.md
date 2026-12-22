@@ -9,6 +9,7 @@
 - [M1 technical plan](design/M1技术计划.md)
 - [M2 technical plan](design/M2技术计划.md)
 - [M3 technical plan](design/M3技术计划.md)
+- [Domain allowlist + DNS audit](design/域名白名单与DNS审计.md)
 - [Bare-metal SLO runbook](design/裸金属取证runbook.md)
 - [M3-Q9 bare-metal evidence (2026-08-31)](design/M3-Q9裸金属取证-2026-08-31.md)
 - [Backend compatibility matrix](design/后端兼容矩阵.md)

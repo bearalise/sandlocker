@@ -506,6 +506,20 @@ components:
             per-instance netns 带 NIC + NAT，可出站（npm/pip install，开放出口无过滤）。egress 仅 FC
             后端且守护 root 运行（隐含 network_egress 能力），否则 create 期 UNSUPPORTED_BY_BACKEND；
             egress 沙箱走冷启动（比恢复慢）、不进池。
+        allow_domains:
+          type: array
+          items:
+            type: string
+          description: >
+            域名粒度出口白名单（ADR-20，M3-Q8，W11）。仅 network=egress 时合法（否则 create 期拒绝）。
+            给出后 egress 从开放出口切换为默认拒绝 + 域名白名单：沙箱全部 UDP/TCP 53 查询被 DNAT 劫持到
+            节点侧 per-sandbox resolver（172.16.0.1:5353），允许域名解析出的 IPv4 动态写入 per-sandbox
+            nft 集合 dns4 放行（未解析/被拒域名默认 drop）；非 A 查询返回 NOERROR 空答案以避免 IPv6 绕过；
+            解析结果按 TTL（60s）跟踪过期回收。匹配规则：裸域 example.com 匹配自身及子域；*.example.com
+            只匹配子域；* 放行全部；大小写与尾点不敏感。每次 DNS 查询写入 append-only 审计
+            （action=dns_query，target=<sandbox>/<domain>，含 qtype/decision/ips/code）。DoH/DoT 缓解：
+            丢弃 UDP/TCP 853 及到知名公共 DoH 端点 IP（DEFAULT_DOH_IPS）的 TCP/443。空/缺省时保持原有开放
+            egress 行为（零回归）。仅 FC 后端 + root。
     Sandbox:
       type: object
       properties:

@@ -124,6 +124,27 @@ jobs:
           echo "$e" | grep -q '"pass":true' || { echo "::error::运行时出口未 pass"; exit 1; }
           echo "PASS：运行时 network:egress 冷启动带 NIC + DNS/NAT 出站 + destroy 零残留"
 
+  # M3 W11（M3-Q8）：域名白名单 + DNS 审计对账（--dns-reconcile）——root + nftables + netns。
+  #   验 allowed 解析成功 / 劫持生效 / denied 拒绝 / 动态加白 / 拒绝流量阻断 / DoT/DoH 阻断 /
+  #   审计落盘 / ruleset 可审计 / 销毁零残留；输出单行 metric=dns_allowlist。
+  dns-allowlist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 nftables + iproute2（netns / nft / DNS 劫持需）
+        run: sudo apt-get update && sudo apt-get install -y nftables iproute2
+      - name: Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+      - name: 构建 sl-node
+        run: cargo build -p sl-node
+      - name: M3 W11 域名白名单 + DNS 审计对账（--dns-reconcile，root 直呼）
+        run: |
+          out=$(sudo ./target/debug/sl-node --dns-reconcile --json)
+          echo "$out"
+          echo "$out" | grep -q '"metric":"dns_allowlist"' || { echo "::error::缺 dns_allowlist 指标"; exit 1; }
+          echo "$out" | grep -q '"pass":true' || { echo "::error::dns_allowlist 未过"; exit 1; }
+          echo "M3-Q8 PASS：域名白名单 + DNS 审计对账通过"
+
   # M2-Q8：allow-network 构建（构建期真 egress）——root + KVM + network。
   #   allow-all 模板 --build：构建沙箱 boot 进具名 netns（veth+tap+host NAT）→ RUN 有真出口。
   #   证据 = guest 内 `nslookup one.one.one.one` 经 resolv.conf=1.1.1.1 解析成功（UDP53 经 NAT 出 uplink），

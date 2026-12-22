@@ -26,6 +26,8 @@ mod dmthin;
 mod nftfw;
 // live 网络拓扑（M2 W1）——具名 netns + veth + host NAT 出口 + tap，把 nftfw 门禁接进 live 出口
 mod netlive;
+// M3 W11（ADR-20 / M3-Q8）：域名粒度出口白名单 + DNS 劫持审计 + DoH/DoT 缓解。
+mod dns;
 // 模板构建引擎（ADR-19，W6）——sandlocker.toml → build-as-sandbox 跑 RUN → 预烘焙快照 + 签名入库
 mod build;
 // OCI 镜像当 rootfs 来源（M2-Q12 / ADR-18 / D5，W3）——host 侧薄 registry v2 拉取/tarball 加载 →
@@ -171,6 +173,8 @@ struct Config {
     uplink: Option<String>,
     /// --net-gate-reconcile：M2 W1 live 出口门禁对账（拓扑+门禁+NAT+无残留），随后退出（需 root）。
     net_gate_reconcile: bool,
+    /// --dns-reconcile：M3 W11（M3-Q8）域名白名单 + DNS 审计对账（需 root）。
+    dns_reconcile: bool,
     /// --net-live-reconcile <模板目录>：M2 W2 方案 A 真 microVM live e2e 对账——冷启动一台真 VM 进
     /// per-instance 具名 netns，forward-hook 门禁 resume 前 ensure（默认 drop）→ guest 侧 nc 到
     /// host：无 allow 被拒 / add_allow 后放行（allow 成功即正向证明 guest 真发包）→ 审计 ruleset +
@@ -362,8 +366,30 @@ pub fn cli_main() {
         let target = raw.get(i + 1).cloned().unwrap_or_default();
         std::process::exit(nftfw::probe(&target));
     }
+    // 隐藏子命令 --dns-probe SERVER:PORT DOMAIN：M3 W11 对账的 DNS 探针（netns 内拉起）。
+    if let Some(i) = raw.iter().position(|a| a == "--dns-probe") {
+        let server = raw.get(i + 1).cloned().unwrap_or_default();
+        let domain = raw.get(i + 2).cloned().unwrap_or_default();
+        if server.is_empty() || domain.is_empty() {
+            eprintln!("用法: sl-node --dns-probe SERVER:PORT DOMAIN");
+            std::process::exit(2);
+        }
+        std::process::exit(dns::dns_probe(&server, &domain));
+    }
 
     let cfg = parse_args();
+
+    // --dns-reconcile：M3 W11（M3-Q8）域名白名单 + DNS 审计对账（需 root）。
+    if cfg.dns_reconcile {
+        match dns::reconcile(cfg.json) {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("[dns] M3-Q8 对账 FAIL: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     // --nftfw-reconcile：W5 nftables 策略 Q7 对账（无策略拒绝/加 allow 放行/销毁删表）。
     if cfg.nftfw_reconcile {
@@ -1861,6 +1887,7 @@ pub(crate) fn cold_boot_egress(
     net: &netlive::LiveNet,
     vcpus: u32,
     mem_mib: u32,
+    dns_server: Option<&str>,
 ) -> Result<(Child, String, String, String), String> {
     let kernel = abspath(&cfg.kernel)?;
     let rootfs = instance_dir.join("rootfs.ext4");
@@ -1903,7 +1930,11 @@ pub(crate) fn cold_boot_egress(
             other => return Err(format!("guest Ping 自检失败: {other:?}")),
         }
         // guest 侧接线：静态 eth0 + 默认路由 + DNS（不依赖内核 IP autoconfig；DNS 走 NAT 出 uplink）。
-        let dns = std::env::var("SL_EGRESS_DNS").unwrap_or_else(|_| "1.1.1.1".into());
+        // 域名白名单模式下 nameserver 指向 netns 网关（nft 会把 53 DNAT 劫持到 resolver）。
+        let dns = dns_server
+            .map(|s| s.to_string())
+            .or_else(|| std::env::var("SL_EGRESS_DNS").ok())
+            .unwrap_or_else(|| "1.1.1.1".into());
         let netup = format!(
             "ip addr add {}/30 dev eth0 && ip link set eth0 up && ip route add default via {} && printf 'nameserver {dns}\\n' > /etc/resolv.conf",
             net.guest_ip(),
@@ -2478,6 +2509,7 @@ fn clone_paths(cfg: &Config) -> Config {
         net_live: cfg.net_live,
         uplink: cfg.uplink.clone(),
         net_gate_reconcile: false,
+        dns_reconcile: false,
         net_live_reconcile: None,
         oci_pull: None,
         oci_out: None,
@@ -4161,6 +4193,7 @@ fn parse_args() -> Config {
         net_live: false,
         uplink: None,
         net_gate_reconcile: false,
+        dns_reconcile: false,
         net_live_reconcile: None,
         oci_pull: None,
         oci_out: None,
@@ -4248,6 +4281,7 @@ fn parse_args() -> Config {
             "--dmthin-reconcile" => cfg.dmthin_reconcile = true,
             "--nftfw-reconcile" => cfg.nftfw_reconcile = true,
             "--net-gate-reconcile" => cfg.net_gate_reconcile = true,
+            "--dns-reconcile" => cfg.dns_reconcile = true,
             "--net-live-reconcile" => cfg.net_live_reconcile = Some(PathBuf::from(take())),
             "--net-live" => cfg.net_live = true,
             "--uplink" => cfg.uplink = Some(take()),
@@ -4342,7 +4376,7 @@ fn parse_args() -> Config {
             "run" => {}
             other => {
                 eprintln!("未知参数: {other}");
-                eprintln!("用法: sl-node [run] [--boot api|config-file|jailer] [--kernel P] [--rootfs P] [--fc P] [--jailer P] [--workdir P] [--cmd \"命令\"] [--snap-create DIR] [--snap-load DIR] [--clone-entropy-check DIR] [--dmthin-reconcile] [--nftfw-reconcile] [--net-gate-reconcile] [--net-live-reconcile 模板DIR] [--net-live] [--uplink IFACE] [--thin] [--oci-pull ref|archive] [--oci-out PATH] [--build sandlocker.toml] [--store DIR] [--orch-reconcile 模板DIR] [--orch-bench 模板DIR] [--pool-bench 模板DIR] [--gvisor-reconcile 模板DIR] [--abi-contract 模板DIR] [--q5-reconcile 模板DIR] [--gw-reconcile 模板DIR] [--pty-reconcile 模板DIR] [--exec-stream-reconcile 模板DIR] [--net-egress-reconcile 模板DIR] [--serve] [--gw-addr host:port] [--addr host:port] [--tick-secs N] [--template-root DIR] [--run-root DIR] [--pool-size N] [--pool-template NAME] [--hot-size N] [--gvisor] [--gvisor-bin PATH] [--no-netns] [--uid N] [--gid N] [--cycles N] [--json] [--hold-secs N]");
+                eprintln!("用法: sl-node [run] [--boot api|config-file|jailer] [--kernel P] [--rootfs P] [--fc P] [--jailer P] [--workdir P] [--cmd \"命令\"] [--snap-create DIR] [--snap-load DIR] [--clone-entropy-check DIR] [--dmthin-reconcile] [--nftfw-reconcile] [--net-gate-reconcile] [--net-live-reconcile 模板DIR] [--net-live] [--uplink IFACE] [--dns-reconcile] [--thin] [--oci-pull ref|archive] [--oci-out PATH] [--build sandlocker.toml] [--store DIR] [--orch-reconcile 模板DIR] [--orch-bench 模板DIR] [--pool-bench 模板DIR] [--gvisor-reconcile 模板DIR] [--abi-contract 模板DIR] [--q5-reconcile 模板DIR] [--gw-reconcile 模板DIR] [--pty-reconcile 模板DIR] [--exec-stream-reconcile 模板DIR] [--net-egress-reconcile 模板DIR] [--serve] [--gw-addr host:port] [--addr host:port] [--tick-secs N] [--template-root DIR] [--run-root DIR] [--pool-size N] [--pool-template NAME] [--hot-size N] [--gvisor] [--gvisor-bin PATH] [--no-netns] [--uid N] [--gid N] [--cycles N] [--json] [--hold-secs N]");
                 std::process::exit(2);
             }
         }

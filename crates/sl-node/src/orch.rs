@@ -57,6 +57,9 @@ pub struct SandboxSpec {
     /// 运行时网络出口（FR-3.3）。`Egress` → 冷启动进 per-instance netns 带 NIC，可出站
     /// （npm/pip install）；`None`（默认）→ 无网卡（快照恢复，秒级）。仅 FC + root。
     pub network: NetworkMode,
+    /// M3 W11（ADR-20 / FR-3.2b）：`network=egress` 且此列表非空时，出口从“开放”切换为
+    /// **默认拒绝 + 域名白名单**（DNS 劫持 + 动态 IP 集合）。空 = 原开放 egress（零回归）。
+    pub allow_domains: Vec<String>,
 }
 
 /// 运行时网络模式（[`SandboxSpec::network`]）。
@@ -80,6 +83,7 @@ impl Default for SandboxSpec {
             required_capabilities: Capabilities::empty(),
             backend: None,
             network: NetworkMode::None,
+            allow_domains: Vec::new(),
         }
     }
 }
@@ -119,7 +123,7 @@ struct LiveMeta {
 /// 进程内 orchestrator（M2 W6 起只管编排）。`store` 按窄接口编程（M3 可换 etcd）；
 /// `backends` 为 Sandbox ABI 多后端注册表（[0]=FC 默认，可选 gVisor，ADR-14）；`template` 默认模板目录。
 pub struct Orch<'a> {
-    store: Box<dyn Store>,
+    store: Arc<dyn Store>,
     backends: Vec<Box<dyn SandboxBackend + Send + 'a>>,
     template: PathBuf,
     live: HashMap<String, LiveMeta>,
@@ -137,9 +141,11 @@ impl<'a> Orch<'a> {
         }
         std::fs::create_dir_all(run_root).map_err(|e| format!("建 run_root 失败 {}: {e}", run_root.display()))?;
         let template = abspath(template)?;
+        // M3 W11：store 以 Arc 共享给 FC 后端（DNS 审计需要写 store）；窄接口不变。
+        let store: Arc<dyn Store> = Arc::from(store);
         // [0] 恒为 FC（默认后端）。gVisor：cfg.gvisor 开且 runsc 可用时注册（M2 W7，能力空集）。
         let mut backends: Vec<Box<dyn SandboxBackend + Send + 'a>> =
-            vec![Box::new(FcBackend::new(cfg, run_root.to_path_buf()))];
+            vec![Box::new(FcBackend::new(cfg, run_root.to_path_buf(), store.clone()))];
         if cfg.gvisor && GvisorBackend::probe(&cfg.gvisor_bin) {
             backends.push(Box::new(GvisorBackend::new(cfg.gvisor_bin.clone(), run_root.to_path_buf())));
         }
@@ -186,6 +192,9 @@ impl<'a> Orch<'a> {
                 .ok_or_else(|| format!("{UNSUPPORTED_BY_BACKEND}: 无此后端 {want:?}（GET /v1/backends 查可用）"))?,
             None => 0,
         };
+        if !spec.allow_domains.is_empty() && spec.network != NetworkMode::Egress {
+            return Err("allow_domains 仅在 network=egress 时合法".into());
+        }
         // 有效需求集 = 显式 required_capabilities +（egress 时）NetworkEgress。
         // FcBackend 仅 root 时报告 NetworkEgress → 非 FC/非 root 请求 egress 在此清晰拒绝。
         let mut required = spec.required_capabilities;
@@ -2141,6 +2150,7 @@ mod tests {
             required_capabilities: Capabilities::empty(),
             backend: None,
             network: NetworkMode::None,
+            allow_domains: Vec::new(),
         };
         let j = build_meta_json("s1", &spec, 1000, 1300, Path::new("/t/hello"));
         assert!(j.contains(r#""id":"s1""#));

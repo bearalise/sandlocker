@@ -12,11 +12,13 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 use crate::backend::{BackendCreate, Capabilities, Capability, ExecTarget, SandboxBackend};
+use crate::dns::{self, DnsCfg, DnsResolver};
 use crate::fcapi::FcApi;
 use crate::netlive::{self, LiveNet};
 use crate::orch::{cp_reflink, prepare_instance_dir, NetworkMode, SandboxSpec};
 use crate::snapcrypt::{self, SnapKey};
 use crate::pool::{HotPool, HotSlot, WarmPool};
+use sl_store::Store;
 use crate::{
     abspath, cold_boot_egress, connect_guest, hex, host_random, kill_group, restore_activate, restore_core, Config,
     LoadOutcome, RestoreCtx,
@@ -37,6 +39,8 @@ struct FcInst {
     /// 运行时 egress（冷启动带 NIC）：持 live 网络句柄，销毁时 `down()` 拆 netns/veth/nft/iptables。
     /// None = 普通（无网卡）恢复态沙箱。
     net: Option<LiveNet>,
+    /// M3 W11：域名白名单 resolver（仅 `allow_domains` 非空的 egress 沙箱）；销毁时先 stop。
+    dns: Option<DnsResolver>,
 }
 
 /// Firecracker 后端。持 cfg（借用，serve 侧 `'static`）+ run_root + 自有在册表 + 温/热池。
@@ -48,11 +52,13 @@ pub struct FcBackend<'a> {
     hot: Option<HotPool>,
     /// M3 W9（ADR-15）：本次快照操作的密钥材料。`None` = 未启用加密，快照明文落盘（M2 行为，零回归）。
     snap_key: Option<Arc<SnapKey>>,
+    /// M3 W11：DNS 审计写 store（与 Orch 共享同一 Arc）。
+    store: Arc<dyn Store>,
 }
 
 impl<'a> FcBackend<'a> {
-    pub fn new(cfg: &'a Config, run_root: PathBuf) -> Self {
-        Self { cfg, run_root, live: HashMap::new(), pool: None, hot: None, snap_key: None }
+    pub fn new(cfg: &'a Config, run_root: PathBuf, store: Arc<dyn Store>) -> Self {
+        Self { cfg, run_root, live: HashMap::new(), pool: None, hot: None, snap_key: None, store }
     }
 
     /// 温池命中判定：请求模板 == 温池模板（均 canonical）且弹到热槽即返回槽；否则 None（走冷路径）。
@@ -111,7 +117,9 @@ impl<'a> FcBackend<'a> {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
-        // live 网络：per-instance netns + tap + NAT masquerade（开放出口=不调 gate_up）。
+        // live 网络：per-instance netns + tap + NAT masquerade。
+        // M3 W11：allow_domains 非空 → 挂 nftfw 门禁（默认 drop）+ resolver + DNS 劫持/DoH/DoT 缓解；
+        // 为空 → 保持开放出口（零回归）。
         let root = unsafe { libc::geteuid() } == 0;
         let uplink = self.cfg.uplink.clone().or_else(|| netlive::detect_uplink(root)).unwrap_or_else(|| "lo".into());
         let ns = netlive::ns_for(&id);
@@ -122,11 +130,61 @@ impl<'a> FcBackend<'a> {
                 return Err(format!("egress 起 live 网络失败: {e}"));
             }
         };
+        let mut resolver: Option<DnsResolver> = None;
+        let mut dns_server: Option<String> = None;
+        if !spec.allow_domains.is_empty() {
+            let table = netlive::table_for(&id);
+            let gate = match netlive::gate_up(&ns, &table, root, /*hook_forward=*/ true) {
+                Ok(g) => g,
+                Err(e) => {
+                    net.down();
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(format!("egress 域名白名单门禁失败: {e}"));
+                }
+            };
+            let dcfg = DnsCfg {
+                sandbox_id: id.clone(),
+                netns: ns.clone(),
+                table,
+                root,
+                hook_forward: true,
+                allow_domains: spec.allow_domains.clone(),
+                overrides: Default::default(),
+                upstream: None,
+                store: Some(self.store.clone()),
+                audit_actor: None,
+            };
+            let r = match DnsResolver::start(dcfg) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = gate.teardown();
+                    net.down();
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(format!("egress DNS resolver 启动失败: {e}"));
+                }
+            };
+            resolver = Some(r);
+            let doh: Vec<String> = dns::DEFAULT_DOH_IPS.iter().map(|s| s.to_string()).collect();
+            if let Err(e) = gate.set_dns_redirect(net.gateway_ip(), dns::RESOLVER_PORT, &doh) {
+                if let Some(r) = resolver.take() {
+                    r.stop();
+                }
+                let _ = gate.teardown();
+                net.down();
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(format!("egress DNS 劫持规则安装失败: {e}"));
+            }
+            // guest 的 nameserver 指向 netns 网关；即使直连 53 也会被 DNAT 劫持到 resolver。
+            dns_server = Some(net.gateway_ip().to_string());
+        }
         // 冷启动带 NIC + 配网 + DNS + Reinit。失败即拆网 + 删目录。
         let (child, machine_id, rng_hex, session_key_hex) =
-            match cold_boot_egress(self.cfg, &dir, &net, spec.vcpus, spec.mem_mib) {
+            match cold_boot_egress(self.cfg, &dir, &net, spec.vcpus, spec.mem_mib, dns_server.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
+                    if let Some(r) = resolver.take() {
+                        r.stop();
+                    }
                     net.down();
                     let _ = std::fs::remove_dir_all(&dir);
                     return Err(format!("egress 冷启动失败: {e}"));
@@ -135,7 +193,15 @@ impl<'a> FcBackend<'a> {
         let total_ms = t.elapsed().as_millis();
         self.live.insert(
             id.clone(),
-            FcInst { child, dir, template: template.to_path_buf(), machine_id: machine_id.clone(), paused: false, net: Some(net) },
+            FcInst {
+                child,
+                dir,
+                template: template.to_path_buf(),
+                machine_id: machine_id.clone(),
+                paused: false,
+                net: Some(net),
+                dns: resolver,
+            },
         );
         Ok(BackendCreate {
             id,
@@ -169,7 +235,7 @@ impl<'a> FcBackend<'a> {
     ) -> BackendCreate {
         let machine_id = o.machine_id.clone();
         self.live
-            .insert(id.clone(), FcInst { child, dir, template, machine_id: machine_id.clone(), paused: false, net: None });
+            .insert(id.clone(), FcInst { child, dir, template, machine_id: machine_id.clone(), paused: false, net: None, dns: None });
         BackendCreate {
             id,
             machine_id,
@@ -263,6 +329,10 @@ impl SandboxBackend for FcBackend<'_> {
     fn destroy(&mut self, id: &str) {
         if let Some(mut inst) = self.live.remove(id) {
             kill_group(&mut inst.child);
+            // M3 W11：先停 DNS resolver（线程持有 netns 内 socket），再拆 live 网络。
+            if let Some(d) = inst.dns.take() {
+                d.stop();
+            }
             // egress 沙箱：拆 live 网络（netns/veth/nft/iptables，幂等）——先杀 VM 再拆网。
             if let Some(net) = &inst.net {
                 net.down();

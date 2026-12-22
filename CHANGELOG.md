@@ -8,9 +8,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 Milestone **M3 Beta in progress** — clustering + multi-tenancy on top of the M2 single-machine base.
 The narrow `Store` trait (already MVCC-shaped in M1) gains an etcd implementation, so the daemon runs
 either single-machine (SQLite, zero regression) or clustered (`--serve --etcd`, multi-replica
-active-standby). W1–W9 delivered: etcd store, leader election, node heartbeat + dead-node reclaim,
+active-standby). W1–W11 delivered: etcd store, leader election, node heartbeat + dead-node reclaim,
 multi-node convergence, API-Key/scope/project multi-tenancy, per-project quota + append-only audit
-(M3-Q4 met), and Prometheus metrics + log sink + a read-only Grafana dashboard (M3-Q5/Q12). The
+(M3-Q4 met), Prometheus metrics + log sink + a read-only Grafana dashboard (M3-Q5/Q12), and domain
+allowlist + DNS audit (M3-Q8, ADR-20). The
 data-plane gateway is now a **separate `sandlocker-gw` process** fed by node-initiated outbound
 streams over mTLS, so cross-node exec/logs/files/ports/streaming work with **zero inbound ports on
 nodes** (M3-Q3 met), and **control-plane operations route the same way** (M3 W4 remainder). Paused snapshots are sealed at rest under a KMS → tenant KEK → per-snapshot DEK
@@ -26,6 +27,29 @@ review: `docs/design/M2出口评审.md`.
 ### Added
 
 #### M3 Beta (clustering + multi-tenancy)
+- **Domain allowlist + DNS audit (ADR-20, M3-Q8, W11)** — `POST /v1/sandboxes` now accepts an
+  optional `allow_domains: string[]` (valid only with `network: "egress"`). When given, the egress
+  sandbox switches from open egress to **default-deny + domain allowlist**: all UDP/TCP 53 queries
+  in the sandbox netns are DNAT-hijacked to a per-sandbox node-side resolver on `172.16.0.1:5353`;
+  IPv4 addresses resolved for allowed domains are dynamically added to a per-sandbox nftables set
+  `dns4` (`ip daddr @dns4 accept`), everything else is dropped. Matching: bare `example.com` matches
+  itself and subdomains, `*.example.com` matches subdomains only, `*` allows all; case- and
+  trailing-dot-insensitive. Non-A queries (e.g. AAAA) return NOERROR with an empty answer to avoid
+  IPv6 bypass; resolved IPs are tracked with a 60 s TTL + refcounts and swept in the background.
+  DoH/DoT mitigation runs in a priority -10 `dnsguard` chain (before `@dns4 accept`): drop UDP/TCP
+  853 and TCP/443 to known public DoH endpoint IPs (`DEFAULT_DOH_IPS`). Every DNS query is written
+  to the existing append-only audit log (`action=dns_query`, `target=<sandbox>/<domain>`, with
+  qtype/decision/ips/code) and is queryable via `GET /v1/audit`. Upstream DNS comes from
+  `SL_DNS_UPSTREAM` (`ip:port`), else the first `/etc/resolv.conf` nameserver, else `1.1.1.1:53`.
+  `sl-node --dns-reconcile` (root, offline-capable via netns + local listener + probe) verifies
+  allow/hijack/deny/dynamic-allow/deny-traffic/DoT/DoH/audit/rules/zero residue and emits
+  `{"metric":"dns_allowlist",...}`; hidden `sl-node --dns-probe SERVER:PORT DOMAIN` is the probe
+  subcommand; `bench.yml` has a `dns-allowlist` job. Empty `allow_domains` keeps the existing open
+  egress behavior (zero regression). FC backend + root only. Known limits: shared CDN IPs widen what
+  is allowed (strict SNI proxy mode is P2); DoH mitigation is incomplete (only well-known public
+  endpoint IPs on 443 plus 853, not private/obscure DoH); TTL/CDN drift is absorbed by re-resolution
+  per query + 60 s TTL sweep; IPv4/A records only; no strict SNI mode. See
+  `docs/design/域名白名单与DNS审计.md`.
 - **OTLP distributed tracing — M3-Q5 now fully met** — `--otlp-endpoint <url>` exports spans as
   OTLP/HTTP-JSON, so one sandbox create is **one trace**: `POST /v1/sandboxes` → `schedule` →
   `relay.create` → `node.create` on the chosen node → `rootfs.copy` / `vmm.api_ready` /

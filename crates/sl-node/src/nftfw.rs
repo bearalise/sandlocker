@@ -7,7 +7,8 @@
 //! `nft list table` 可审计（P3 刚需）。
 //!
 //! 抽象方法对应 ADR-21 的防火墙后端接口：ensure / add_allow / remove_allow / teardown。
-//! （set_dns_redirect、域名粒度白名单是 M2，FR-3.2b/3.4，本周不做。）
+//! M3 W11（ADR-20 / M3-Q8）增加域名粒度白名单：dns4 集合 + add/remove_dns_ip；
+//! DNS 审计与 DoH/DoT 缓解：set_dns_redirect（53 DNAT 到 resolver + 853/443 阻断）。
 //!
 //! 特权模型（同 dmthin，承 D2）：
 //!   - euid==0（生产 / CI root）：直呼 nft / ip。
@@ -55,9 +56,11 @@ fn ensure_script(table: &str, hook_forward: bool) -> String {
          table inet {table} {{\n\
          \tset allow4 {{ type ipv4_addr; }}\n\
          \tset allowport {{ type inet_service; }}\n\
+         \tset dns4 {{ type ipv4_addr; }}\n\
          \tchain egress {{\n\
          \t\ttype filter hook {hook} priority 0; policy drop;\n\
          \t\tct state established,related accept\n\
+         \t\tip daddr @dns4 accept\n\
          \t\tip daddr @allow4 tcp dport @allowport accept\n\
          \t}}\n\
          }}\n"
@@ -150,21 +153,102 @@ fn tool_run(root: bool, tool: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// 生成 `set_dns_redirect` 的 nft 脚本（纯字符串，无副作用 → 可无特权单测）。
+/// 一次 `nft -f -` 原子安装：DNS 53 DNAT 到指定 resolver + 放行 resolver 端口 + DoT/DoH 缓解。
+/// `hook_forward` 决定 nat 链挂 prerouting（拦转发进 netns 的 DNS）还是 output（拦进程自身 DNS）。
+fn dns_redirect_script(
+    table: &str,
+    hook_forward: bool,
+    resolver_ip: &str,
+    resolver_port: u16,
+    doh_ips: &[String],
+) -> String {
+    let nat_hook = if hook_forward { "prerouting" } else { "output" };
+    let filter_hook = if hook_forward { "forward" } else { "output" };
+    // DoT/DoH 阻断放在独立 `dnsguard` 链（priority -10），先于 egress（priority 0）求值——
+    // 否则已被域名解析写入 dns4 的 IP 会在 `@dns4 accept` 处先行放行，853/443 阻断失效。
+    let mut s = format!(
+        "add chain inet {table} dnsnat {{ type nat hook {nat_hook} priority dstnat; policy accept; }}\n\
+         add rule inet {table} dnsnat udp dport 53 dnat ip to {resolver_ip}:{resolver_port}\n\
+         add rule inet {table} dnsnat tcp dport 53 dnat ip to {resolver_ip}:{resolver_port}\n\
+         add rule inet {table} egress ip daddr {resolver_ip} udp dport {resolver_port} accept\n\
+         add rule inet {table} egress ip daddr {resolver_ip} tcp dport {resolver_port} accept\n\
+         add chain inet {table} dnsguard {{ type filter hook {filter_hook} priority -10; policy accept; }}\n\
+         add rule inet {table} dnsguard udp dport 853 drop\n\
+         add rule inet {table} dnsguard tcp dport 853 drop\n"
+    );
+    if !doh_ips.is_empty() {
+        s.push_str(&format!(
+            "add rule inet {table} dnsguard ip daddr {{ {} }} tcp dport 443 drop\n",
+            doh_ips.join(", ")
+        ));
+    }
+    s
+}
+
 /// 一张已建好的 per-sandbox 策略 table 句柄。
+#[derive(Clone)]
 pub struct Sandbox {
     table: String,
     root: bool,
     netns: Option<String>,
+    hook_forward: bool,
 }
 
 impl Sandbox {
-    /// 原子建 per-sandbox table：默认 drop 的 egress 链 + 空 allow4/allowport 集合。
+    /// 只构造句柄、不执行 ensure（table 已存在时用）。
+    pub fn attach(cfg: &FwCfg) -> Sandbox {
+        Sandbox {
+            table: cfg.table.clone(),
+            root: cfg.root,
+            netns: cfg.netns.clone(),
+            hook_forward: cfg.hook_forward,
+        }
+    }
+
+    /// 原子建 per-sandbox table：默认 drop 的 egress 链 + 空 allow4/allowport/dns4 集合。
     /// `add`+`delete`+重定义 三句一事务 → 无论先前状态如何都落到干净初值（幂等）。
     pub fn ensure(cfg: &FwCfg) -> Result<Sandbox, String> {
         let t = &cfg.table;
         let script = ensure_script(t, cfg.hook_forward);
         nft_apply(cfg.root, cfg.netns.as_deref(), &script)?;
-        Ok(Sandbox { table: t.clone(), root: cfg.root, netns: cfg.netns.clone() })
+        Ok(Sandbox {
+            table: t.clone(),
+            root: cfg.root,
+            netns: cfg.netns.clone(),
+            hook_forward: cfg.hook_forward,
+        })
+    }
+
+    /// 把域名解析结果 IP 写入 dns4 集合（域名粒度白名单动态放行）。
+    pub fn add_dns_ip(&self, ip: &str) -> Result<(), String> {
+        let ns = self.netns.as_deref();
+        nft_run(self.root, ns, &["add", "element", "inet", &self.table, "dns4", &format!("{{ {ip} }}")])?;
+        Ok(())
+    }
+
+    /// 从 dns4 集合移除 IP（域名解析结果过期/撤销；允许调用方忽略错误）。
+    pub fn remove_dns_ip(&self, ip: &str) -> Result<(), String> {
+        let ns = self.netns.as_deref();
+        nft_run(self.root, ns, &["delete", "element", "inet", &self.table, "dns4", &format!("{{ {ip} }}")])?;
+        Ok(())
+    }
+
+    /// 原子安装 DNS 重定向 + DoT/DoH 缓解（见 `dns_redirect_script`）。
+    pub fn set_dns_redirect(
+        &self,
+        resolver_ip: &str,
+        resolver_port: u16,
+        doh_ips: &[String],
+    ) -> Result<(), String> {
+        let script = dns_redirect_script(
+            &self.table,
+            self.hook_forward,
+            resolver_ip,
+            resolver_port,
+            doh_ips,
+        );
+        nft_apply(self.root, self.netns.as_deref(), &script)
     }
 
     /// 放行一条 (IP, 端口)：往两个集合各加一元素（原子增量，不动链/表）。
@@ -358,6 +442,8 @@ mod tests {
         assert!(script.contains("type ipv4_addr"), "需 IP 集合 allow4");
         assert!(script.contains("type inet_service"), "需端口集合 allowport");
         assert!(script.contains("ip daddr @allow4 tcp dport @allowport accept"), "需放行规则");
+        assert!(script.contains("set dns4 { type ipv4_addr; }"), "需域名解析结果集合 dns4");
+        assert!(script.contains("ip daddr @dns4 accept"), "需放行 dns4 集合规则");
         // add+delete+重定义 三句一事务 → 幂等
         assert!(script.starts_with(&format!("add table inet {t}\ndelete table inet {t}\n")));
     }
@@ -375,6 +461,40 @@ mod tests {
         assert!(script.contains("ct state established,related accept"), "live 变体保留回程放行（否则放行的连接收不到应答）");
         assert!(script.contains("ip daddr @allow4 tcp dport @allowport accept"), "live 变体复用同一放行规则");
         assert!(script.starts_with(&format!("add table inet {t}\ndelete table inet {t}\n")), "live 变体同样三句一事务幂等");
+    }
+
+    // set_dns_redirect 脚本形状：output/prerouting 两种 hook、DNAT 规则、853 drop、DoH 空/非空。
+    #[test]
+    fn dns_redirect_script_shape() {
+        let t = "sl_fw_ut";
+        let resolver = "172.16.0.1";
+        let port = 5353u16;
+
+        // 非 live（进程自身出站）：nat 挂 output hook
+        let s_out = dns_redirect_script(t, false, resolver, port, &[]);
+        assert!(s_out.contains("add chain inet sl_fw_ut dnsnat { type nat hook output priority dstnat; policy accept; }"));
+        assert!(!s_out.contains("hook prerouting"), "output 变体不挂 prerouting");
+        assert!(s_out.contains("add rule inet sl_fw_ut dnsnat udp dport 53 dnat ip to 172.16.0.1:5353"));
+        assert!(s_out.contains("add rule inet sl_fw_ut dnsnat tcp dport 53 dnat ip to 172.16.0.1:5353"));
+        assert!(s_out.contains("add rule inet sl_fw_ut egress ip daddr 172.16.0.1 udp dport 5353 accept"));
+        assert!(s_out.contains("add rule inet sl_fw_ut egress ip daddr 172.16.0.1 tcp dport 5353 accept"));
+        assert!(s_out.contains("add chain inet sl_fw_ut dnsguard { type filter hook output priority -10; policy accept; }"));
+        assert!(s_out.contains("add rule inet sl_fw_ut dnsguard udp dport 853 drop"));
+        assert!(s_out.contains("add rule inet sl_fw_ut dnsguard tcp dport 853 drop"));
+        assert!(!s_out.contains("tcp dport 443 drop"), "doh_ips 为空时不生成 DoH 规则");
+
+        // live（转发流量）：nat 挂 prerouting hook
+        let s_fwd = dns_redirect_script(t, true, resolver, port, &[]);
+        assert!(s_fwd.contains("add chain inet sl_fw_ut dnsnat { type nat hook prerouting priority dstnat; policy accept; }"));
+        assert!(!s_fwd.contains("hook output"), "forward 变体不挂 output");
+        assert!(s_fwd.contains("add chain inet sl_fw_ut dnsguard { type filter hook forward priority -10; policy accept; }"));
+
+        // DoH 非空：匿名集合语法一次 drop 多个 DoH IP
+        let doh = vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()];
+        let s_doh = dns_redirect_script(t, false, resolver, port, &doh);
+        assert!(s_doh.contains(
+            "add rule inet sl_fw_ut dnsguard ip daddr { 1.1.1.1, 8.8.8.8 } tcp dport 443 drop"
+        ));
     }
 
     #[test]
