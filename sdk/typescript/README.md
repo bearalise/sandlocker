@@ -80,6 +80,8 @@ The recommended entry point. Factory methods create/discover sandboxes; instance
 | `env` | `Record<string, string>` | — | Injected as sandbox labels / metadata. |
 | `network` | `"none" \| "egress"` | `"none"` | `"egress"` cold-boots the sandbox with a NIC + NAT so it can reach the internet (e.g. `npm install`). FC backend + root daemon only; slower than snapshot-restore, not pooled. |
 | `allowDomains` | `string[]` | — | With `network: "egress"`: switches from open egress to default-deny + domain allowlist (DNS hijack + dynamic IP set, M3 W11). Bare domain matches itself + subdomains; `*.example.com` subdomains only; `*` allows all. |
+| `backend` | `"fc" \| "gvisor"` | `"fc"` | Explicit backend selection (ADR-14). |
+| `requiredCapabilities` | `string[]` | — | Require backend capabilities (e.g. `["pause_resume"]`); unmet capabilities reject at create time with `UNSUPPORTED_BY_BACKEND`. |
 | `addr` | `string` | `127.0.0.1:7878` | Daemon address (ignored if `client` is supplied). |
 | `client` | `Client` | — | Reuse a shared low-level client. |
 

@@ -72,7 +72,8 @@ fn usage() {
          \x20 build <file.sandlocker.toml> [--json]                        构建模板（预烘焙快照入库）\n\
          \x20 build --rebuild-all [--json]                                从已注册 manifest 的源 TOML 重建全部模板（ADR-16）\n\
          \x20 run <template> [--ttl N] [--idle N] [--network none|egress]\n\
-         \x20     [--allow-domain D]... -- <cmd...>                          建沙箱→执行→打印→销毁（跑完即焚）\n\
+         \x20     [--allow-domain D]... [--backend fc|gvisor] [--require-cap C]... -- <cmd...>\n\
+         \x20                                                              建沙箱→执行→打印→销毁（跑完即焚）\n\
          \x20 ps [--json]                                                  列运行中沙箱\n\
          \x20 exec <id> -- <cmd...>                                        在沙箱内执行命令\n\
          \x20 expose <id> <guest-port> [--host-port N] [--bind ADDR]       暴露 VM 内端口（稳定地址 L4 透传）\n\
@@ -222,6 +223,8 @@ fn cmd_run(opts: &Opts, sub: &[String]) -> Result<i32, String> {
     let idle = take_flag(&mut head, "--idle");
     let network = take_flag(&mut head, "--network");
     let allow_domains = take_all_flags(&mut head, "--allow-domain");
+    let backend = take_flag(&mut head, "--backend");
+    let required_caps = take_all_flags(&mut head, "--require-cap");
     if let Some(n) = &network {
         if n != "none" && n != "egress" {
             return Err(format!("--network 取值 none|egress，得到 {n:?}"));
@@ -230,15 +233,28 @@ fn cmd_run(opts: &Opts, sub: &[String]) -> Result<i32, String> {
     if !allow_domains.is_empty() && network.as_deref() != Some("egress") {
         return Err("--allow-domain 需同时给 --network egress".into());
     }
+    if let Some(b) = &backend {
+        if b != "fc" && b != "gvisor" {
+            return Err(format!("--backend 取值 fc|gvisor，得到 {b:?}"));
+        }
+    }
     let template = head.first().ok_or(
-        "用法: sandlocker run <template> [--ttl N --idle N] [--network none|egress] [--allow-domain D]... -- <cmd...>",
+        "用法: sandlocker run <template> [--ttl N --idle N] [--network none|egress] [--allow-domain D]... [--backend fc|gvisor] [--require-cap C]... -- <cmd...>",
     )?;
     if cmdv.is_empty() {
         return Err("缺少要执行的命令（`-- <cmd...>`）".into());
     }
 
     // 建沙箱
-    let body = build_create_body(template, ttl.as_deref(), idle.as_deref(), network.as_deref(), &allow_domains);
+    let body = build_create_body(
+        template,
+        ttl.as_deref(),
+        idle.as_deref(),
+        network.as_deref(),
+        &allow_domains,
+        backend.as_deref(),
+        &required_caps,
+    );
     let (code, resp) = http(&opts.addr, "POST", "/v1/sandboxes", Some(&body), "application/json")?;
     if code != 201 {
         return Err(format!("创建沙箱失败（HTTP {code}）: {resp}"));
@@ -395,6 +411,8 @@ fn build_create_body(
     idle: Option<&str>,
     network: Option<&str>,
     allow_domains: &[String],
+    backend: Option<&str>,
+    required_caps: &[String],
 ) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("template".into(), serde_json::Value::String(template.to_string()));
@@ -413,6 +431,15 @@ fn build_create_body(
         obj.insert(
             "allow_domains".into(),
             serde_json::Value::Array(allow_domains.iter().cloned().map(serde_json::Value::String).collect()),
+        );
+    }
+    if let Some(b) = backend {
+        obj.insert("backend".into(), serde_json::Value::String(b.to_string()));
+    }
+    if !required_caps.is_empty() {
+        obj.insert(
+            "required_capabilities".into(),
+            serde_json::Value::Array(required_caps.iter().cloned().map(serde_json::Value::String).collect()),
         );
     }
     serde_json::Value::Object(obj).to_string()
@@ -567,8 +594,8 @@ mod tests {
 
     #[test]
     fn create_body_minimal_and_full() {
-        assert_eq!(build_create_body("hello", None, None, None, &[]), r#"{"template":"hello"}"#);
-        let full = build_create_body("hello", Some("300"), Some("120"), None, &[]);
+        assert_eq!(build_create_body("hello", None, None, None, &[], None, &[]), r#"{"template":"hello"}"#);
+        let full = build_create_body("hello", Some("300"), Some("120"), None, &[], None, &[]);
         let v: serde_json::Value = serde_json::from_str(&full).unwrap();
         assert_eq!(v["template"], "hello");
         assert_eq!(v["ttl"], 300);
@@ -579,11 +606,15 @@ mod tests {
             None,
             Some("egress"),
             &["pypi.org".to_string(), "*.pythonhosted.org".to_string()],
+            Some("gvisor"),
+            &["pause_resume".to_string()],
         );
         let v: serde_json::Value = serde_json::from_str(&egress).unwrap();
         assert_eq!(v["network"], "egress");
         assert_eq!(v["allow_domains"][0], "pypi.org");
         assert_eq!(v["allow_domains"][1], "*.pythonhosted.org");
+        assert_eq!(v["backend"], "gvisor");
+        assert_eq!(v["required_capabilities"][0], "pause_resume");
     }
 
     #[test]

@@ -27,6 +27,12 @@ review: `docs/design/M2出口评审.md`.
 ### Added
 
 #### M3 Beta (clustering + multi-tenancy)
+- **CLI + SDK backend/capability selection (TS 0.5.2 / Python 0.2.2)** — `sandlocker run` now
+  accepts `--backend fc|gvisor` and repeatable `--require-cap <name>`; TypeScript
+  `CreateOptions.backend` / `requiredCapabilities` and Python
+  `Sandbox.create(..., backend=..., required_capabilities=[...])` pass `backend` /
+  `required_capabilities` through to `POST /v1/sandboxes`, so users can select gVisor or declare
+  required capabilities (e.g. `pause_resume`) from CLI/SDK.
 - **CLI + SDK `allow_domains` support (TS 0.5.1 / Python 0.2.1)** — the domain allowlist is now
   reachable from user-facing clients: `sandlocker run <template> --network egress --allow-domain
   pypi.org --allow-domain '*.pythonhosted.org' -- <cmd...>` (repeatable, requires `--network

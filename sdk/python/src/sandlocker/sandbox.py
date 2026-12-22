@@ -61,6 +61,8 @@ class Sandbox:
         env=None,
         network=None,
         allow_domains=None,
+        backend=None,
+        required_capabilities=None,
         addr=DEFAULT_ADDR,
         client=None,
         api_key=None,
@@ -77,6 +79,9 @@ class Sandbox:
                   开放出口）；仅 FC 后端 + 守护 root，且走冷启动（比恢复慢）、不进池。
         allow_domains : list[str]，仅 network="egress" 合法；给出后 egress 切为默认拒绝 + 域名白名单
                   （DNS 劫持 + 动态 IP 集合，M3 W11 / ADR-20）。
+        backend : "fc"（默认）| "gvisor"；显式选后端（ADR-14）。
+        required_capabilities : list[str]；要求后端具备的能力（如 ["pause_resume"]），
+                  不满足即创建期 UNSUPPORTED_BY_BACKEND。
         """
         c = client or Client(addr=addr, api_key=api_key)
         body = {"template": template, "ttl": int(timeout)}
@@ -92,6 +97,10 @@ class Sandbox:
             body["network"] = network
         if allow_domains:
             body["allow_domains"] = list(allow_domains)
+        if backend:
+            body["backend"] = backend
+        if required_capabilities:
+            body["required_capabilities"] = list(required_capabilities)
         resp = c.create_sandbox(body)
         sid = resp.get("id")
         if not sid:

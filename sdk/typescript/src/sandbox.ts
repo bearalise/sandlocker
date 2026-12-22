@@ -42,6 +42,10 @@ export interface CreateOptions {
    * 出口切为默认拒绝 + 域名白名单（DNS 劫持 + 动态 IP 集合）。
    */
   allowDomains?: string[];
+  /** 显式选后端（ADR-14）：`"fc"`（默认）| `"gvisor"`。 */
+  backend?: "fc" | "gvisor";
+  /** 要求后端具备的能力（如 `["pause_resume"]`）；不满足即创建期 UNSUPPORTED_BY_BACKEND。 */
+  requiredCapabilities?: string[];
   addr?: string;
   client?: Client;
   /** M3 W6 多租户 API Key（`Authorization: Bearer`）；缺省取环境变量 `SANDLOCKER_API_KEY`。 */
@@ -77,6 +81,9 @@ export class Sandbox {
     if (opts.env && Object.keys(opts.env).length > 0) body.env = { ...opts.env };
     if (opts.network && opts.network !== "none") body.network = opts.network;
     if (opts.allowDomains && opts.allowDomains.length > 0) body.allow_domains = [...opts.allowDomains];
+    if (opts.backend) body.backend = opts.backend;
+    if (opts.requiredCapabilities && opts.requiredCapabilities.length > 0)
+      body.required_capabilities = [...opts.requiredCapabilities];
     const resp = await c.createSandbox(body);
     const id = resp?.id;
     if (!id) throw new ApiError(201, `create 响应缺 id: ${JSON.stringify(resp)}`);

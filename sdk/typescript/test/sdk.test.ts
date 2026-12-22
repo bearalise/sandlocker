@@ -54,6 +54,8 @@ function startFakeDaemon(): Promise<{ addr: string; close: () => Promise<void>; 
               labels: b.env ?? {},
               network: b.network ?? "none", // 回显以便断言 SDK 透传 network 选项
               allow_domains: b.allow_domains ?? [],
+              backend: b.backend ?? "fc",
+              required_capabilities: b.required_capabilities ?? [],
             });
             return send(res, 201, meta);
           }
@@ -299,6 +301,26 @@ test("create：allowDomains 选项透传到 allow_domains（缺省不发）", as
       allowDomains: ["pypi.org", "*.pythonhosted.org"],
     });
     assert.deepEqual(d.state.sandboxes.get(b.id).allow_domains, ["pypi.org", "*.pythonhosted.org"]);
+    await a.kill();
+    await b.kill();
+  } finally {
+    await d.close();
+  }
+});
+
+test("create：backend / requiredCapabilities 透传", async () => {
+  const d = await startFakeDaemon();
+  try {
+    const a = await Sandbox.create("hello", { addr: d.addr });
+    assert.equal(d.state.sandboxes.get(a.id).backend, "fc");
+    assert.deepEqual(d.state.sandboxes.get(a.id).required_capabilities, []);
+    const b = await Sandbox.create("hello", {
+      addr: d.addr,
+      backend: "gvisor",
+      requiredCapabilities: ["pause_resume"],
+    });
+    assert.equal(d.state.sandboxes.get(b.id).backend, "gvisor");
+    assert.deepEqual(d.state.sandboxes.get(b.id).required_capabilities, ["pause_resume"]);
     await a.kill();
     await b.kill();
   } finally {

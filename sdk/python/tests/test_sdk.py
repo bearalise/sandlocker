@@ -96,6 +96,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "labels": req.get("env", {}),
                 "network": req.get("network", "none"),  # 回显以便断言 SDK 透传
                 "allow_domains": req.get("allow_domains", []),
+                "backend": req.get("backend", "fc"),
+                "required_capabilities": req.get("required_capabilities", []),
             }
             self.state.sandboxes[sid] = meta
             return self._json(201, meta)
@@ -278,6 +280,20 @@ class SdkTest(unittest.TestCase):
                 d.state.sandboxes[b.id]["allow_domains"],
                 ["pypi.org", "*.pythonhosted.org"],
             )
+            a.kill()
+            b.kill()
+
+    def test_create_backend_and_capabilities_options(self):
+        with FakeDaemon() as d:
+            a = Sandbox.create(template="hello", addr=d.addr)
+            self.assertEqual(d.state.sandboxes[a.id]["backend"], "fc")
+            self.assertEqual(d.state.sandboxes[a.id]["required_capabilities"], [])
+            b = Sandbox.create(
+                template="hello", backend="gvisor",
+                required_capabilities=["pause_resume"], addr=d.addr,
+            )
+            self.assertEqual(d.state.sandboxes[b.id]["backend"], "gvisor")
+            self.assertEqual(d.state.sandboxes[b.id]["required_capabilities"], ["pause_resume"])
             a.kill()
             b.kill()
 
